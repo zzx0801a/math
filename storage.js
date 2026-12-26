@@ -55,6 +55,7 @@ export function isPassThrough(error) {
     error.name === 'QuestionInputError' ||
     error.name === 'QuestionNotFoundError' ||
     error.name === 'KnowledgePointInputError' ||
+    error.name === 'KnowledgePointReferenceError' ||
     error.name === 'PlanInputError' ||
     error.name === 'PlanNotFoundError' ||
     error.name === 'StudyInputError' ||

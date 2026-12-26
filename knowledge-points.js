@@ -1,13 +1,14 @@
 /**
- * Normalize model-supplied knowledge-point names and resolve them against the
- * shared dictionary. Names within a question are resolved first and deduplicated
- * by id, so collation-equivalent spellings do not create duplicate links.
+ * Validate knowledge-point tool arguments. Saving a question accepts only
+ * existing integer dictionary IDs; a missing canonical concept is created by
+ * the separate createKnowledgePoint operation after a complete dictionary read.
  */
 export const KNOWLEDGE_POINT_LIMITS = Object.freeze({
   name: 255,
   perQuestion: 10,
-  listDefault: 20,
-  listMax: 50,
+  listDefault: 50,
+  listMax: 100,
+  idMax: 4_294_967_295, // knowledge_points.id is INT UNSIGNED
 })
 
 export class KnowledgePointInputError extends Error {
@@ -17,83 +18,89 @@ export class KnowledgePointInputError extends Error {
   }
 }
 
+export class KnowledgePointReferenceError extends Error {
+  constructor(message) {
+    super(message)
+    this.name = 'KnowledgePointReferenceError'
+  }
+}
+
 function plainObject(value) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
   const prototype = Object.getPrototypeOf(value)
   return prototype === Object.prototype || prototype === null
 }
 
-/** Return trimmed names in input order. Structural and blank values are rejected. */
-export function normalizeKnowledgePoints(input) {
-  if (!Array.isArray(input)) {
-    throw new KnowledgePointInputError('考点参数 knowledgePoints 必须是考点名称数组，不能是字符串或单个 ID。')
+/** Validate the sole canonical name of a new dictionary entry. */
+export function normalizeKnowledgePointName(input) {
+  if (!plainObject(input)) throw new KnowledgePointInputError('新建考点参数必须是一个对象，只包含规范考点名称 name。')
+  const unknown = Object.keys(input).filter(key => key !== 'name')
+  if (unknown.length > 0) throw new KnowledgePointInputError(`新建考点参数包含不支持的字段：${unknown.join('、')}。`)
+  if (typeof input.name !== 'string') throw new KnowledgePointInputError('规范考点名称（name）必须是字符串。')
+  const name = input.name.trim()
+  if (name.length === 0) throw new KnowledgePointInputError('规范考点名称（name）不能为空或纯空白。')
+  if (name.length > KNOWLEDGE_POINT_LIMITS.name) {
+    throw new KnowledgePointInputError(`规范考点名称（name）不能超过 ${KNOWLEDGE_POINT_LIMITS.name} 个字符。`)
   }
-  if (input.length < 1 || input.length > KNOWLEDGE_POINT_LIMITS.perQuestion) {
-    throw new KnowledgePointInputError(`每道题必须提供 1 到 ${KNOWLEDGE_POINT_LIMITS.perQuestion} 个考点名称。`)
-  }
-  return Object.freeze(input.map((value, index) => {
-    if (typeof value !== 'string') {
-      throw new KnowledgePointInputError(`knowledgePoints[${index}] 必须是考点名称字符串。`)
-    }
-    const name = value.trim()
-    if (name.length === 0) throw new KnowledgePointInputError(`knowledgePoints[${index}] 不能为空或纯空白。`)
-    if (name.length > KNOWLEDGE_POINT_LIMITS.name) {
-      throw new KnowledgePointInputError(`knowledgePoints[${index}] 不能超过 ${KNOWLEDGE_POINT_LIMITS.name} 个字符。`)
-    }
-    return name
-  }))
+  return name
 }
 
-/** Validate the optional substring and page size of the dictionary listing. */
+/**
+ * Validate a question's knowledgePoints: a nonempty array (1–10 items) of
+ * existing dictionary IDs. Names, numeric strings, null, unknown structures,
+ * fractional numbers and out-of-range integers are rejected. Duplicate valid
+ * IDs are removed and the result is sorted in dictionary ID order.
+ */
+export function normalizeKnowledgePoints(input) {
+  if (!Array.isArray(input)) {
+    throw new KnowledgePointInputError('考点参数 knowledgePoints 必须是已有考点的正整数 ID 数组；名称请用 math_list_knowledge_points 查询或 math_create_knowledge_point 单独创建。')
+  }
+  if (input.length < 1 || input.length > KNOWLEDGE_POINT_LIMITS.perQuestion) {
+    throw new KnowledgePointInputError(`每道题必须提供 1 到 ${KNOWLEDGE_POINT_LIMITS.perQuestion} 个考点 ID。`)
+  }
+  const ids = new Set()
+  for (let index = 0; index < input.length; index += 1) {
+    const id = input[index]
+    if (!Number.isSafeInteger(id) || id < 1 || id > KNOWLEDGE_POINT_LIMITS.idMax) {
+      throw new KnowledgePointInputError(`knowledgePoints[${index}] 必须是已存在考点的正整数 ID（1–${KNOWLEDGE_POINT_LIMITS.idMax}），不能传名称、数字字符串或小数。`)
+    }
+    ids.add(id)
+  }
+  return Object.freeze([...ids].sort((a, b) => a - b))
+}
+
+/** Validate the stable ID-ordered pagination used to read the full dictionary. */
 export function normalizeKnowledgePointList(input = {}) {
   if (!plainObject(input)) throw new KnowledgePointInputError('考点列表参数必须是一个对象。')
-  const unknown = Object.keys(input).filter(key => key !== 'query' && key !== 'limit')
+  const unknown = Object.keys(input).filter(key => key !== 'limit' && key !== 'offset')
   if (unknown.length > 0) throw new KnowledgePointInputError(`考点列表参数包含不支持的字段：${unknown.join('、')}。`)
-  let query = null
-  if (Object.hasOwn(input, 'query') && input.query !== null) {
-    if (typeof input.query !== 'string') throw new KnowledgePointInputError('query 必须是字符串。')
-    query = input.query.trim()
-    if (query.length > KNOWLEDGE_POINT_LIMITS.name) {
-      throw new KnowledgePointInputError(`query 不能超过 ${KNOWLEDGE_POINT_LIMITS.name} 个字符。`)
-    }
-    if (query === '') query = null
-  }
   const limit = input.limit === undefined ? KNOWLEDGE_POINT_LIMITS.listDefault : input.limit
   if (!Number.isInteger(limit) || limit < 1 || limit > KNOWLEDGE_POINT_LIMITS.listMax) {
     throw new KnowledgePointInputError(`考点列表 limit 必须是 1 到 ${KNOWLEDGE_POINT_LIMITS.listMax} 的整数。`)
   }
-  return Object.freeze({ query, limit })
+  const offset = input.offset === undefined ? 0 : input.offset
+  if (!Number.isSafeInteger(offset) || offset < 0) {
+    throw new KnowledgePointInputError('考点列表 offset 必须是非负整数。')
+  }
+  return Object.freeze({ limit, offset })
 }
 
 /**
- * Insert or reuse a unique name inside the caller's transaction. MySQL's
- * unique index on name serializes concurrent first insertions; LAST_INSERT_ID
- * returns the existing id when another transaction won the race.
+ * Read all requested IDs from the dictionary without creating any rows.
+ * The caller validates that the number of returned rows matches the distinct
+ * requested IDs; any missing ID rejects the entire question write.
  */
-export async function findOrCreateKnowledgePoint(connection, pointsTable, name) {
-  const [result] = await connection.execute(
-    `INSERT INTO ${pointsTable} (name) VALUES (?)
-     ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)`,
-    [name],
-  )
-  const id = Number(result.insertId)
-  if (!Number.isSafeInteger(id) || id < 1) throw new Error('MySQL 返回了无效的考点记录 id。')
-  return id
-}
-
-/** Resolve a validated name array to distinct, persisted dictionary rows. */
-export async function resolveKnowledgePoints(connection, pointsTable, names) {
-  const ids = new Set()
-  // Stable dictionary insertion order prevents avoidable lock cycles when two
-  // transactions introduce the same set of new names in opposite orders.
-  const uniqueNames = [...new Set(names)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
-  for (const name of uniqueNames) ids.add(await findOrCreateKnowledgePoint(connection, pointsTable, name))
-  const ordered = [...ids].sort((a, b) => a - b)
-  const placeholders = ordered.map(() => '?').join(', ')
+export async function resolveExistingKnowledgePoints(connection, pointsTable, ids) {
+  if (!Array.isArray(ids) || ids.length === 0) throw new KnowledgePointInputError('至少需要一个已有考点 ID。')
+  const placeholders = ids.map(() => '?').join(', ')
   const [rows] = await connection.execute(
     `SELECT id, name FROM ${pointsTable} WHERE id IN (${placeholders}) ORDER BY id ASC`,
-    ordered,
+    ids,
   )
-  if (rows.length !== ordered.length) throw new Error('部分已解析的考点无法从字典读回。')
+  const known = new Set(rows.map(row => Number(row.id)))
+  const missing = ids.filter(id => !known.has(id))
+  if (missing.length > 0) {
+    throw new KnowledgePointReferenceError(`考点 ID ${missing.join('、')} 不存在于 knowledge_points 字典，本次操作未写入任何数据。请先用 math_list_knowledge_points 查询已有考点；确定缺失时再用 math_create_knowledge_point 单独创建，保存题目不会自动新增考点。`)
+  }
   return Object.freeze(rows.map(row => Object.freeze({ id: Number(row.id), name: String(row.name) })))
 }

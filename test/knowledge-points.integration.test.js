@@ -136,8 +136,9 @@ test('migrate 003 builds an actual 0.5.0 fixture: idempotent, preserves rows, ex
 
   // Refuse before creating extra objects. All three store entry points guard the retired layout.
   questions = createQuestionStore(config)
-  await assert.rejects(() => questions.saveQuestion({ question: 'q', correctAnswer: 'a', analysis: 'p', knowledgePoints: ['k'] }), /003_knowledge_points/)
+  await assert.rejects(() => questions.saveQuestion({ question: 'q', correctAnswer: 'a', analysis: 'p', knowledgePoints: [1] }), /003_knowledge_points/)
   await assert.rejects(() => questions.listKnowledgePoints({}), /003_knowledge_points/)
+  await assert.rejects(() => questions.createKnowledgePoint({ name: '不应新建' }), /003_knowledge_points/)
   const guardPlans = createStudyPlanStore(config), guardStats = createStudyStatisticsStore(config)
   try {
     await assert.rejects(() => guardPlans.ensureSchema(), /003_knowledge_points/)
@@ -202,13 +203,54 @@ test('migrate 003 builds an actual 0.5.0 fixture: idempotent, preserves rows, ex
   assert.deepEqual(await rows(`SELECT * FROM ${full}.math_questions`), id2Before)
   assert.deepEqual(await rows(`SELECT * FROM ${full}.knowledge_points ORDER BY id`), points)
   assert.equal((await definitionSnapshot(legacy, afterTables)).cols.length, afterCols.length)
-  // The new store now works on the migrated schema with no reset of existing rows.
-  const updated = await questions.updateQuestion({ id: 2, knowledgePoints: ['莱布尼茨判别法', 'p 级数的敛散性'] })
+  // 0.7.0 uses the migrated schema without changes: save/update link existing
+  // IDs and never insert dictionary rows. Explicit create is the only writer.
+  const beforeUpdate = await rows(`SELECT * FROM ${full}.math_questions WHERE id = 2`)
+  await assert.rejects(() => questions.updateQuestion({ id: 2, knowledgePoints: [1, 999999], wrongAnswer: '禁止部分写入', errorReason: '禁止部分写入' }), /不存在于 knowledge_points/)
+  assert.deepEqual(await rows(`SELECT * FROM ${full}.math_questions WHERE id = 2`), beforeUpdate)
+  const updated = await questions.updateQuestion({ id: 2, knowledgePoints: [points[2].id, points[0].id, points[2].id] })
   assert.deepEqual(updated.knowledgePoints, [points[0], points[2]])
-  assert.ok((await questions.listKnowledgePoints({ query: '判别法' })).total >= 1)
+  assert.deepEqual(await rows(`SELECT * FROM ${full}.knowledge_points ORDER BY id`), points, 'update neither adds nor removes dictionary rows')
+  assert.deepEqual(await rows(`SELECT knowledge_point_id FROM ${full}.question_knowledge_points ORDER BY knowledge_point_id`), [{ knowledge_point_id: 1 }, { knowledge_point_id: 3 }])
+  const afterUpdate = await rows(`SELECT * FROM ${full}.math_questions WHERE id = 2`)
+  assert.notEqual(afterUpdate[0].updated_at, beforeUpdate[0].updated_at, 'a real link replacement refreshes updated_at')
+  assert.equal(afterUpdate[0].error_time, beforeUpdate[0].error_time)
+  const added = await questions.createKnowledgePoint({ name: '变限积分求导' })
+  assert.equal(added.created, true)
+  assert.ok(Number.isSafeInteger(added.knowledgePoint.id) && added.knowledgePoint.id > points[2].id)
+  const dictionary = [...points, added.knowledgePoint]
+  const repeated = await questions.createKnowledgePoint({ name: ' 变限积分求导 ' })
+  assert.equal(repeated.created, false)
+  assert.deepEqual(repeated.knowledgePoint, added.knowledgePoint)
+  const listed = await questions.listKnowledgePoints({ limit: 2, offset: 0 })
+  assert.deepEqual(listed.knowledgePoints, dictionary.slice(0, 2))
+  assert.equal(listed.total, dictionary.length)
+  assert.equal(listed.count, 2)
+  assert.equal(listed.nextOffset, 2)
+  assert.equal(listed.hasMore, true)
+  const listedNext = await questions.listKnowledgePoints({ limit: 2, offset: listed.nextOffset })
+  assert.deepEqual(listedNext.knowledgePoints, dictionary.slice(2))
+  if (dictionary.length > 4) {
+    assert.equal(listedNext.hasMore, true)
+    assert.equal(listedNext.nextOffset, 4)
+    const listedLast = await questions.listKnowledgePoints({ limit: 2, offset: listedNext.nextOffset })
+    assert.deepEqual(listedLast.knowledgePoints, dictionary.slice(4))
+    assert.equal(listedLast.hasMore, false)
+    assert.equal(listedLast.nextOffset, null)
+  } else {
+    assert.equal(listedNext.hasMore, false)
+    assert.equal(listedNext.nextOffset, null)
+  }
+  // The existing question's row retains its text and time; explicit creation
+  // has no automatic question association. New saving references the created ID and 1.
+  assert.deepEqual(await rows(`SELECT * FROM ${full}.math_questions WHERE id = 2`), afterUpdate, 'explicit creation does not automatically associate the point with any question')
+  assert.deepEqual(await rows(`SELECT * FROM ${full}.question_knowledge_points ORDER BY question_id, knowledge_point_id`), [{ question_id: 2, knowledge_point_id: 1 }, { question_id: 2, knowledge_point_id: 3 }])
+  const saved = await questions.saveQuestion({ question: '迁移后新保存题', correctAnswer: '答案', analysis: '解析', knowledgePoints: [added.knowledgePoint.id, 1, added.knowledgePoint.id] })
+  assert.deepEqual(saved.knowledgePoints, [points[0], added.knowledgePoint])
+  assert.equal((await rows(`SELECT COUNT(*) AS n FROM ${full}.knowledge_points`))[0].n, dictionary.length)
 })
 
-test('transaction rollback and concurrent dictionary reuse: no orphan questions/links on failures', async () => {
+test('explicit creation concurrency, transaction rollback and concurrent ID-only save/update: no orphan rows or mixed links', async () => {
   // Use a fresh schema via the public DDL path.
   const freshName = `${baseName}_fresh`, fresh = `\`${freshName}\``
   const freshConfig = { ...config, database: freshName }
@@ -216,9 +258,18 @@ test('transaction rollback and concurrent dictionary reuse: no orphan questions/
   await admin.query(`CREATE DATABASE ${fresh} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci`)
   try {
     await q.ensureSchema(); await p.ensureSchema(); await s.ensureSchema()
-    const base = { question: '事务失败题', correctAnswer: 'a', analysis: 'p', knowledgePoints: ['既有知识点A', '新知识点B'] }
+    const pointA = (await q.createKnowledgePoint({ name: '既有知识点A' })).knowledgePoint
+    const pointB = (await q.createKnowledgePoint({ name: '既有知识点B' })).knowledgePoint
+    const pointC = (await q.createKnowledgePoint({ name: '既有知识点C' })).knowledgePoint
+    assert.deepEqual([pointA.id, pointB.id, pointC.id], [1, 2, 3])
+    await assert.rejects(() => q.saveQuestion({ question: '未知考点ID不写题', correctAnswer: 'a', analysis: 'p', knowledgePoints: [pointA.id, 2_000_000_000], wrongAnswer: '错', errorReason: '不应自动建立该错因' }), /不存在于 knowledge_points/)
+    assert.equal((await admin.query(`SELECT COUNT(*) AS n FROM ${fresh}.error_reason WHERE reason = '不应自动建立该错因'`))[0][0].n, 0)
+    const base = { question: '事务失败题', correctAnswer: 'a', analysis: 'p', knowledgePoints: [pointA.id, pointB.id, pointA.id] }
+    await q.ensureSchema()
+    assert.equal((await admin.query(`SELECT COUNT(*) AS n FROM ${fresh}.knowledge_points`))[0][0].n, 3)
     const ok = await q.saveQuestion(base)
     assert.equal(ok.knowledgePoints.length, 2)
+    assert.deepEqual(ok.knowledgePoints, [pointA, pointB])
     const before = {
       q: (await admin.query(`SELECT * FROM ${fresh}.math_questions ORDER BY id`))[0],
       kp: (await admin.query(`SELECT * FROM ${fresh}.knowledge_points ORDER BY id`))[0],
@@ -227,50 +278,90 @@ test('transaction rollback and concurrent dictionary reuse: no orphan questions/
     await admin.query(`CREATE TRIGGER ${fresh}.\`trg_fail_point_insert\` BEFORE INSERT ON ${fresh}.\`knowledge_points\` FOR EACH ROW
       BEGIN IF NEW.name = '触发新增考点失败' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'induced point insert failure'; END IF; END`)
     try {
-      await assert.rejects(() => q.saveQuestion({ ...base, question: '回滚新增题', knowledgePoints: ['既有知识点A', '触发新增考点失败'] }), /错题写入失败/)
-      // Existing failed dict insert is before q2 insertion; also inject link failure on q1 update.
+      await assert.rejects(() => q.createKnowledgePoint({ name: '触发新增考点失败' }), /考点字典创建失败.*induced point insert failure/)
+      assert.deepEqual((await admin.query(`SELECT * FROM ${fresh}.knowledge_points ORDER BY id`))[0], before.kp)
       await admin.query(`DROP TRIGGER ${fresh}.\`trg_fail_point_insert\``)
       await admin.query(`CREATE TRIGGER ${fresh}.\`trg_fail_qkp_link\` BEFORE INSERT ON ${fresh}.\`question_knowledge_points\` FOR EACH ROW
-        BEGIN IF NEW.knowledge_point_id = (SELECT id FROM ${fresh}.\`knowledge_points\` WHERE name = '新知识点B') THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'induced link insert failure'; END IF; END`)
-      await assert.rejects(() => q.updateQuestion({ id: ok.id, question: '应该回滚', knowledgePoints: ['既有知识点A', '新知识点B', '新知识点C'] }), /错题更新失败/)
+        BEGIN IF NEW.knowledge_point_id = 3 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'induced link insert failure'; END IF; END`)
+      // The first two links are already inserted when the third fails. The new
+      // question, its links and a newly parsed error-reason row must all roll back.
+      await assert.rejects(() => q.saveQuestion({ ...base, question: '回滚新增题', knowledgePoints: [1, 2, 3], wrongAnswer: '错', errorReason: 'FORCE_DICTIONARY_FAILURE' }), /错题写入失败/)
+      // Updating deletes both old links first, then inserts 1 successfully and
+      // fails on 3. Question text, error reason and both original links restore.
+      await assert.rejects(() => q.updateQuestion({ id: ok.id, question: '应该回滚', analysis: '也不能变', knowledgePoints: [1, 3], wrongAnswer: '错', errorReason: 'FORCE_DICTIONARY_FAILURE' }), /错题更新失败/)
     } finally {
       await admin.query(`DROP TRIGGER IF EXISTS ${fresh}.\`trg_fail_point_insert\``)
       await admin.query(`DROP TRIGGER IF EXISTS ${fresh}.\`trg_fail_qkp_link\``)
     }
     assert.deepEqual((await admin.query(`SELECT * FROM ${fresh}.math_questions ORDER BY id`))[0], before.q)
-    assert.deepEqual((await admin.query(`SELECT * FROM ${fresh}.knowledge_points ORDER BY id`))[0].filter(k => k.id <= ok.knowledgePoints.at(-1).id), before.kp)
+    assert.deepEqual((await admin.query(`SELECT * FROM ${fresh}.knowledge_points ORDER BY id`))[0], before.kp)
     assert.deepEqual((await admin.query(`SELECT * FROM ${fresh}.question_knowledge_points ORDER BY question_id, knowledge_point_id`))[0], before.links)
     assert.equal((await admin.query(`SELECT COUNT(*) AS n FROM ${fresh}.knowledge_points WHERE name = '触发新增考点失败'`))[0][0].n, 0)
     assert.equal((await admin.query(`SELECT COUNT(*) AS n FROM ${fresh}.math_questions WHERE question = '回滚新增题'`))[0][0].n, 0)
+    assert.equal((await admin.query(`SELECT COUNT(*) AS n FROM ${fresh}.error_reason WHERE reason = 'FORCE_DICTIONARY_FAILURE'`))[0][0].n, 0)
 
-    // Concurrent first insertion of the same new canonical names in opposite orders.
-    const pairs = Array.from({ length: 4 }, (_, i) => [`并发新考点A${i}`, `并发新考点B${i}`])
-    const submissions = pairs.flatMap(set => [
-      q.saveQuestion({ ...base, question: `并发写${set[0]}`, knowledgePoints: set }),
-      q.saveQuestion({ ...base, question: `并发写${set[1]}`, knowledgePoints: [...set].reverse() }),
+    // Only explicit creation adds names. Concurrent attempts with the same name
+    // (including collation-equivalent spelling) resolve to one canonical row.
+    const names = Array.from({ length: 4 }, (_, i) => `并发新建规范考点${String.fromCharCode(65 + i)}`)
+    const creations = names.flatMap(name => [
+      q.createKnowledgePoint({ name }),
+      q.createKnowledgePoint({ name: `  ${name}  ` }),
+      q.createKnowledgePoint({ name: name.toLowerCase() }),
     ])
-    const results = await Promise.all(submissions)
-    assert.equal(results.length, 8)
-    for (const result of results) assert.equal(result.knowledgePoints.length, 2)
-    for (const [a, b] of pairs) {
-      const dbRows = (await admin.query(`SELECT id, name FROM ${fresh}.knowledge_points WHERE name IN (?, ?) ORDER BY id`, [a, b]))[0]
-      assert.equal(dbRows.length, 2)
-      assert.equal((await admin.query(`SELECT COUNT(*) AS n FROM ${fresh}.knowledge_points WHERE name = ?`, [a]))[0][0].n, 1)
-      assert.equal((await admin.query(`SELECT COUNT(*) AS n FROM ${fresh}.knowledge_points WHERE name = ?`, [b]))[0][0].n, 1)
+    const created = await Promise.all(creations)
+    assert.equal(created.length, 12)
+    for (const [i, name] of names.entries()) {
+      const group = created.slice(i * 3, i * 3 + 3)
+      assert.equal(group.filter(result => result.created === true).length, 1, `exactly one actual INSERT for ${name}`)
+      assert.equal(group.every(result => result.knowledgePoint.id === group[0].knowledgePoint.id && result.knowledgePoint.name === name), true)
+      const dbRows = (await admin.query(`SELECT id, name FROM ${fresh}.knowledge_points WHERE id = ?`, [group[0].knowledgePoint.id]))[0]
+      assert.deepEqual(dbRows, [{ id: group[0].knowledgePoint.id, name }])
+      assert.equal((await admin.query(`SELECT COUNT(*) AS n FROM ${fresh}.knowledge_points WHERE name = ?`, [name]))[0][0].n, 1)
     }
-    // Concurrent update of the same question's two fields and different sets must never lose its knowledge-point links.
-    const c1 = await q.saveQuestion({ ...base, question: '并发更新同一道题', knowledgePoints: ['旧考点A'] })
-    const c2 = await q.saveQuestion({ ...base, question: '并发更新第二道题', knowledgePoints: ['旧考点A'] })
-    const sets = [['并发集合A', '并发集合B'], ['并发集合B', '并发集合C'], ['并发集合A', '并发集合C'], ['并发集合D']]
+    const dictionaryIds = [1, 2, 3, ...created.filter(result => result.created).map(result => result.knowledgePoint.id)].sort((a, b) => a - b)
+    const dictionaryCount = (await admin.query(`SELECT COUNT(*) AS n FROM ${fresh}.knowledge_points`))[0][0].n
+    assert.equal(dictionaryCount, 7)
+    // Concurrent saves with different orderings/repetitions of existing IDs.
+    // They must share canonical dictionary rows without adding any, and each
+    // new question must receive its complete set once.
+    const saves = await Promise.all(Array.from({ length: 10 }, (_, i) => {
+      const chosen = dictionaryIds.filter((_, j) => (i + j) % 3 !== 0)
+      return q.saveQuestion({ question: `并发保存已有ID题${i}`, correctAnswer: 'a', analysis: `并发保存解析${i}`, knowledgePoints: [...chosen, chosen[0]].reverse() })
+    }))
+    assert.equal(saves.length, 10)
+    assert.equal(new Set(saves.map(result => result.id)).size, 10)
+    for (const [i, saved] of saves.entries()) {
+      const chosen = dictionaryIds.filter((_, j) => (i + j) % 3 !== 0)
+      assert.deepEqual(saved.knowledgePoints.map(point => point.id), chosen)
+      assert.deepEqual((await admin.query(`SELECT knowledge_point_id FROM ${fresh}.question_knowledge_points WHERE question_id = ? ORDER BY knowledge_point_id`, [saved.id]))[0].map(r => r.knowledge_point_id), chosen)
+    }
+    assert.equal((await admin.query(`SELECT COUNT(*) AS n FROM ${fresh}.knowledge_points`))[0][0].n, dictionaryCount, 'concurrent saves never insert dictionary rows')
+    // Concurrent updates of the same question must serialize on its row lock;
+    // final analysis and final links come from the same update (no lost/torn set).
+    const c1 = await q.saveQuestion({ ...base, question: '并发更新同一道题', knowledgePoints: [pointA.id] })
+    const c2 = await q.saveQuestion({ ...base, question: '并发更新第二道题', knowledgePoints: [pointA.id] })
+    const setPositions = [
+      [1, 2], [2, 3], [1, 3], [4, 5, 6], [5, 7], [2, 4, 7], [1, 6, 7], [3, 4],
+    ]
+    // Concurrent explicit creates may consume auto_increment IDs on duplicate
+    // attempts; use the IDs actually stored for the created canonical rows.
+    const sets = setPositions.map(positions => positions.map(position => dictionaryIds[position - 1]))
     const updates = await Promise.allSettled(sets.map((set, i) => q.updateQuestion({ id: c1.id, knowledgePoints: set, analysis: `并发解析${i}` })))
     const rejected = updates.filter(r => r.status === 'rejected')
     for (const failure of rejected) assert.match(String(failure.reason?.message), /死锁|Deadlock|锁等待|Lock wait|错题更新失败|ER_LOCK_DEADLOCK|ER_LOCK_WAIT_TIMEOUT/i)
-    const storedLinks = (await admin.query(`SELECT k.name FROM ${fresh}.question_knowledge_points qkp JOIN ${fresh}.knowledge_points k ON k.id = qkp.knowledge_point_id WHERE qkp.question_id = ? ORDER BY k.id`, [c1.id]))[0].map(r => r.name)
-    assert.ok(storedLinks.length >= 1, 'a successful update leaves a nonempty, complete set')
-    assert.ok(sets.some(set => [...set].sort().join('|') === [...storedLinks].sort().join('|')), 'stored links equal one whole submitted set, never a partial mix')
+    for (const [i, outcome] of updates.entries()) {
+      if (outcome.status === 'fulfilled') assert.deepEqual(outcome.value.knowledgePoints.map(point => point.id), sets[i], `successful update ${i} returned its own complete set`)
+    }
+    const finalQuestion = (await admin.query(`SELECT question, analysis, updated_at, error_time, error_reason_id FROM ${fresh}.math_questions WHERE id = ?`, [c1.id]))[0][0]
+    const storedLinks = (await admin.query(`SELECT knowledge_point_id FROM ${fresh}.question_knowledge_points WHERE question_id = ? ORDER BY knowledge_point_id`, [c1.id]))[0].map(r => r.knowledge_point_id)
+    const finalIndex = Number(finalQuestion.analysis.replace('并发解析', ''))
+    assert.equal(Number.isInteger(finalIndex), true)
+    assert.deepEqual(storedLinks, sets[finalIndex], 'the last committed analysis is paired with its complete submitted set, never a mix or empty')
+    assert.deepEqual(updates[finalIndex].value.knowledgePoints.map(point => point.id), storedLinks)
+    assert.equal(await admin.query(`SELECT COUNT(*) AS n FROM ${fresh}.knowledge_points`).then(([r]) => r[0].n), dictionaryCount)
     // Another independent question keeps its own set after concurrent edits to the first.
-    assert.deepEqual((await admin.query(`SELECT k.name FROM ${fresh}.question_knowledge_points qkp JOIN ${fresh}.knowledge_points k ON k.id = qkp.knowledge_point_id WHERE qkp.question_id = ?`, [c2.id]))[0].map(r => r.name), ['旧考点A'])
-    console.log(`concurrent same-question updates: success=${updates.length - rejected.length}, rejected=${rejected.length}, final=${storedLinks.join(',')}`)
+    assert.deepEqual((await admin.query(`SELECT knowledge_point_id FROM ${fresh}.question_knowledge_points WHERE question_id = ?`, [c2.id]))[0].map(r => r.knowledge_point_id), [1])
+    console.log(`concurrent same-question updates: success=${updates.length - rejected.length}, rejected=${rejected.length}, final=${finalIndex} => IDs ${storedLinks.join(',')}`)
     await q.close(); await p.close(); await s.close()
   } finally {
     await q.close().catch(() => {}); await p.close().catch(() => {}); await s.close().catch(() => {})

@@ -1,8 +1,8 @@
 {
   "name": "@local/math",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
-  "description": "Kaoyan mathematics tutor for math-prefixed DSH workspaces, with local MySQL questions, multi-point knowledge and error-reason dictionaries, study plans and study statistics.",
+  "description": "Kaoyan mathematics tutor for math-prefixed DSH workspaces, with local MySQL questions, paginated reusable knowledge and error-reason dictionaries, ID-only question links, study plans and study statistics.",
   "type": "module",
   "exports": {
     ".": "./index.js",

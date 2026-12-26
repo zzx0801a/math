@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url'
 import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import * as math from '../index.js'
-import { SAVE_QUESTION_TOOL, UPDATE_QUESTION_TOOL, LIST_KNOWLEDGE_POINTS_TOOL } from '../question-tools.js'
+import { SAVE_QUESTION_TOOL, UPDATE_QUESTION_TOOL, LIST_KNOWLEDGE_POINTS_TOOL, CREATE_KNOWLEDGE_POINT_TOOL } from '../question-tools.js'
 import { PLAN_TOOLS, STATISTIC_TOOLS } from '../study-tools.js'
 
 // Optional local check against the real installed Host prompt registry. It is
@@ -135,7 +135,7 @@ test('real DSH tools accept only in-workspace calls and validate schemas without
     const inAgent = { session: { id: 'session-in' } }
     const outAgent = { session: { id: 'session-out' } }
     const ids = [
-      SAVE_QUESTION_TOOL, UPDATE_QUESTION_TOOL, LIST_KNOWLEDGE_POINTS_TOOL,
+      SAVE_QUESTION_TOOL, UPDATE_QUESTION_TOOL, LIST_KNOWLEDGE_POINTS_TOOL, CREATE_KNOWLEDGE_POINT_TOOL,
       PLAN_TOOLS.create, PLAN_TOOLS.update, PLAN_TOOLS.get, PLAN_TOOLS.list,
       STATISTIC_TOOLS.record, STATISTIC_TOOLS.update, STATISTIC_TOOLS.void, STATISTIC_TOOLS.list, STATISTIC_TOOLS.summary,
     ]
@@ -149,15 +149,22 @@ test('real DSH tools accept only in-workspace calls and validate schemas without
     const questionSaveSchema = schemaOf(SAVE_QUESTION_TOOL)
     assert.ok(questionSaveSchema.properties.knowledgePoints)
     assert.equal(questionSaveSchema.properties.knowledgePoints.type, 'array')
-    assert.equal(questionSaveSchema.properties.knowledgePoints.items.type, 'string')
+    assert.equal(questionSaveSchema.properties.knowledgePoints.items.type, 'integer')
+    assert.equal(questionSaveSchema.required.includes('knowledgePoints'), true)
     assert.ok(questionSaveSchema.required.includes('knowledgePoints'))
     assert.equal(Object.hasOwn(questionSaveSchema.properties, 'knowledgePoint'), false)
     const questionUpdateSchema = schemaOf(UPDATE_QUESTION_TOOL)
     assert.ok(questionUpdateSchema.properties.knowledgePoints)
+    assert.equal(questionUpdateSchema.properties.knowledgePoints.items.type, 'integer')
     assert.equal(Object.hasOwn(questionUpdateSchema.properties, 'knowledgePoint'), false)
     assert.ok(!questionUpdateSchema.required.includes('knowledgePoints'))
     const pointListSchema = schemaOf(LIST_KNOWLEDGE_POINTS_TOOL)
-    assert.deepEqual(Object.keys(pointListSchema.properties).sort(), ['limit', 'query'])
+    assert.deepEqual(Object.keys(pointListSchema.properties).sort(), ['limit', 'offset'])
+    assert.equal(Object.hasOwn(pointListSchema.properties, 'query'), false)
+    const pointCreateSchema = schemaOf(CREATE_KNOWLEDGE_POINT_TOOL)
+    assert.deepEqual(Object.keys(pointCreateSchema.properties), ['name'])
+    assert.equal(pointCreateSchema.required.includes('name'), true)
+    assert.equal(pointCreateSchema.properties.name.type, 'string')
     assert.deepEqual(Object.keys(planCreateSchema.properties).sort(), ['planContent', 'stage', 'status', 'subject', 'targetScore', 'title'])
     assert.equal(allowsNull(planCreateSchema.properties.targetScore), true)
     assert.equal(allowsNull(schemaOf(PLAN_TOOLS.update).properties.targetScore), true)
@@ -187,7 +194,7 @@ test('real DSH tools accept only in-workspace calls and validate schemas without
     // Hidden tools fail at the native root before reaching store code. Both
     // definitions also guard again inside execute as defense in depth.
     for (const name of ids) {
-      const refused = await execute(outAgent, name, name === ids[0] ? { question: 'q', correctAnswer: 'a', analysis: 'p', knowledgePoints: ['k'] } : name === ids[2] ? {} : { id: 1, wrongAnswer: 'w', errorReason: 'r' })
+      const refused = await execute(outAgent, name, name === ids[0] ? { question: 'q', correctAnswer: 'a', analysis: 'p', knowledgePoints: [1] } : name === ids[2] ? {} : name === ids[3] ? { name: '新规范考点' } : { id: 1, wrongAnswer: 'w', errorReason: 'r' })
       assert.equal(refused.isError, true)
       assert.match(refused.content[0].text, /unknown tool/)
       assert.doesNotMatch(refused.content[0].text, /mysql2|not expected/i)
@@ -195,7 +202,7 @@ test('real DSH tools accept only in-workspace calls and validate schemas without
     for (const name of ids) {
       const definition = ctx.tools.get(name, outAgent) ?? native.getAll().find(entry => entry.name === name)
       assert.ok(definition)
-      await assert.rejects(() => definition.execute(name === ids[0] ? { question: 'q', correctAnswer: 'a', analysis: 'p', knowledgePoints: ['k'] } : { id: 1, wrongAnswer: 'w', errorReason: 'r' }, { agent: outAgent, signal: new AbortController().signal }), /仅在名称以 math 开头的工作区/)
+      await assert.rejects(() => definition.execute(name === ids[0] ? { question: 'q', correctAnswer: 'a', analysis: 'p', knowledgePoints: [1] } : name === ids[3] ? { name: '新规范考点' } : { id: 1, wrongAnswer: 'w', errorReason: 'r' }, { agent: outAgent, signal: new AbortController().signal }), /仅在名称以 math 开头的工作区/)
     }
     for (const name of ids.slice(2)) {
       const definition = ctx.tools.get(name, outAgent) ?? native.getAll().find(entry => entry.name === name)
@@ -205,17 +212,27 @@ test('real DSH tools accept only in-workspace calls and validate schemas without
     // Native DSH schema validation rejects missing, unknown, or mismatched fields.
     for (const args of [
       { question: 'q' },
-      { question: 'q', correctAnswer: 'a', analysis: 'p', knowledgePoints: ['k'], wrongAnswer: 'only one side' },
-      { question: 'q', correctAnswer: 'a', analysis: 'p', knowledgePoints: ['k'], errorReason: 'only one side' },
-      { question: 'q', correctAnswer: 'a', analysis: 'p', knowledgePoints: ['k'], errorTime: '2026-01-01' },
+      { question: 'q', correctAnswer: 'a', analysis: 'p', knowledgePoints: [1], wrongAnswer: 'only one side' },
+      { question: 'q', correctAnswer: 'a', analysis: 'p', knowledgePoints: [1], errorReason: 'only one side' },
+      { question: 'q', correctAnswer: 'a', analysis: 'p', knowledgePoints: [1], errorTime: '2026-01-01' },
       { question: 'q', correctAnswer: 'a', analysis: 'p', knowledgePoint: 'old singular field' },
       { question: 'q', correctAnswer: 'a', analysis: 'p', knowledgePoints: 'not an array' },
       { question: 'q', correctAnswer: 'a', analysis: 'p', knowledgePoints: '1,2' },
+      { question: 'q', correctAnswer: 'a', analysis: 'p', knowledgePoints: [] },
+      { question: 'q', correctAnswer: 'a', analysis: 'p', knowledgePoints: [1, '2'] },
+      { question: 'q', correctAnswer: 'a', analysis: 'p', knowledgePoints: [1, 2.5] },
+      { question: 'q', correctAnswer: 'a', analysis: 'p', knowledgePoints: [{ id: 1 }] },
+      { question: 'q', correctAnswer: 'a', analysis: 'p', knowledgePoints: Array.from({ length: 11 }, (_, i) => i + 1) },
       { question: 'q', correctAnswer: 'a', analysis: 'p' },
     ]) {
       const invalid = await execute(inAgent, ids[0], args)
       assert.equal(invalid.isError, true)
-      assert.match(invalid.error.message, /错题参数|题目|正确答案|错误答案|不支持的字段|考点参数|knowledgePoints|1 到 10 个考点/)
+      assert.match(invalid.error.message, /错题参数|题目|正确答案|错误答案|不支持的字段|考点参数|knowledgePoints|1 到 10 个考点|at most|between/)
+    }
+    for (const args of [{ question: 'q', correctAnswer: 'a', analysis: 'p', knowledgePoints: [0] }, { question: 'q', correctAnswer: 'a', analysis: 'p', knowledgePoints: [-1] }, { question: 'q', correctAnswer: 'a', analysis: 'p', knowledgePoints: [1.5] }, { question: 'q', correctAnswer: 'a', analysis: 'p', knowledgePoints: [4294967296] }]) {
+      const invalid = await execute(inAgent, ids[0], args)
+      assert.equal(invalid.isError, true)
+      assert.match(invalid.content[0].text, /正整数 ID|不超过|1–4294967295|knowledgePoints/)
     }
     const invalidUpdate = await execute(inAgent, ids[1], { id: 0, analysis: 'p' })
     assert.equal(invalidUpdate.isError, true)
@@ -235,9 +252,17 @@ test('real DSH tools accept only in-workspace calls and validate schemas without
       [STATISTIC_TOOLS.void, { id: '1' }, /id/],
       [STATISTIC_TOOLS.list, { answerResult: '正确' }, /answerResult/],
       [STATISTIC_TOOLS.summary, { groupBy: 'activity' }, /groupBy/],
-      [LIST_KNOWLEDGE_POINTS_TOOL, { query: 123 }, /query/],
+      [LIST_KNOWLEDGE_POINTS_TOOL, { query: '积分' }, /query/],
       [LIST_KNOWLEDGE_POINTS_TOOL, { id: 1 }, /id/],
       [LIST_KNOWLEDGE_POINTS_TOOL, { limit: '10' }, /limit/],
+      [LIST_KNOWLEDGE_POINTS_TOOL, { offset: -1 }, /offset/],
+      [LIST_KNOWLEDGE_POINTS_TOOL, { offset: 1.5 }, /offset/],
+      [LIST_KNOWLEDGE_POINTS_TOOL, { limit: 0 }, /limit|minimum/],
+      [LIST_KNOWLEDGE_POINTS_TOOL, { limit: 101 }, /limit|maximum/],
+      [CREATE_KNOWLEDGE_POINT_TOOL, {}, /name/],
+      [CREATE_KNOWLEDGE_POINT_TOOL, { name: ['一条', '两条'] }, /name|string/],
+      [CREATE_KNOWLEDGE_POINT_TOOL, { name: 'x', id: 1 }, /id/],
+      [CREATE_KNOWLEDGE_POINT_TOOL, { name: 123 }, /name|string/],
     ]
     for (const [name, args, pattern] of invalidCalls) {
       const invalid = await execute(inAgent, name, args)
@@ -248,10 +273,10 @@ test('real DSH tools accept only in-workspace calls and validate schemas without
     // A live title change withdraws both tool visibility and tool availability.
     workspaces[0].title = 'reading'
     assert.deepEqual(ctx.tools.getAll(inAgent).filter(d => d.name.startsWith('math_')), [])
-    const changed = await execute(inAgent, ids[0], { question: 'q', correctAnswer: 'a', analysis: 'p', knowledgePoints: ['k'] })
+    const changed = await execute(inAgent, ids[0], { question: 'q', correctAnswer: 'a', analysis: 'p', knowledgePoints: [1] })
     assert.match(changed.content[0].text, /unknown tool|MySQL|database/i)
     workspaces[0].title = 'mathematics'
-    assert.equal(ctx.tools.getAll(inAgent).filter(d => d.name.startsWith('math_')).length, 12)
+    assert.equal(ctx.tools.getAll(inAgent).filter(d => d.name.startsWith('math_')).length, 13)
     await mathFiber.dispose()
     assert.equal(ctx.tools.get('math_save_question', inAgent), undefined)
   } finally {

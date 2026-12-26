@@ -80,7 +80,7 @@ function errorPair(input) {
 export function normalizeNewQuestion(input) {
   objectInput(input, SAVE_KEYS)
   const record = Object.fromEntries(REQUIRED_FIELDS.map(field => [field, text(input[field], field)]))
-  if (!Object.hasOwn(input, 'knowledgePoints')) throw new QuestionInputError('题目考点（knowledgePoints）不能为空，必须提供 1 到 10 个规范考点名称。')
+  if (!Object.hasOwn(input, 'knowledgePoints')) throw new QuestionInputError('题目考点（knowledgePoints）不能为空，必须提供 1 到 10 个已有考点的正整数 ID。')
   record.knowledgePoints = normalizeKnowledgePoints(input.knowledgePoints)
   const pair = errorPair(input)
   record.wrongAnswer = pair?.wrongAnswer ?? null

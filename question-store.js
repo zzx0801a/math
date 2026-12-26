@@ -2,7 +2,7 @@ import { normalizeNewQuestion, normalizeQuestionUpdate } from './question-valida
 import { createMathPool, databaseName, isPassThrough, mathStorageError } from './storage.js'
 import { ensureQuestionSchema } from './schema.js'
 import { findErrorReasonId, findOrCreateErrorReason } from './error-reason.js'
-import { normalizeKnowledgePointList, resolveKnowledgePoints } from './knowledge-points.js'
+import { normalizeKnowledgePointName, normalizeKnowledgePointList, resolveExistingKnowledgePoints } from './knowledge-points.js'
 
 const TABLE = 'math_questions'
 const REASON_TABLE = 'error_reason'
@@ -92,8 +92,11 @@ export function createQuestionStore(config) {
     try {
       connection = await pool.getConnection()
       await connection.beginTransaction()
-      // Resolve (reuse or create) the dictionary row before inserting the
-      // question so its real error_reason.id can be bound directly.
+      // Saving a question references existing knowledge-point IDs only. A
+      // missing canonical concept is added via the separate create operation.
+      const points = await resolveExistingKnowledgePoints(connection, pointsTable, record.knowledgePoints)
+      // Resolve (reuse or create) the error_reason dictionary row before
+      // inserting the question; reading error-reason text is unchanged in 0.7.0.
       const errorReasonId = record.errorReason === null
         ? null
         : await findOrCreateErrorReason(connection, reasonTable, record.errorReason)
@@ -105,7 +108,6 @@ export function createQuestionStore(config) {
       )
       const id = Number(result.insertId)
       if (!Number.isSafeInteger(id) || id < 1) throw new Error('MySQL 返回了无效的记录 id。')
-      const points = await resolveKnowledgePoints(connection, pointsTable, record.knowledgePoints)
       await insertLinks(connection, id, points)
       const [rows] = await connection.execute(
         `SELECT error_time AS errorTime, (wrong_answer IS NOT NULL) AS hasErrorDetails,
@@ -146,7 +148,7 @@ export function createQuestionStore(config) {
       let knowledgePoints
       for (const key of Object.keys(patch)) {
         if (key === 'knowledgePoints') {
-          knowledgePoints = await resolveKnowledgePoints(connection, pointsTable, patch.knowledgePoints)
+          knowledgePoints = await resolveExistingKnowledgePoints(connection, pointsTable, patch.knowledgePoints)
           continue
         }
         if (key === 'errorReason') {
@@ -175,7 +177,7 @@ export function createQuestionStore(config) {
         const unchanged = previous.length === nextIds.length && previous.every((point, index) => point.id === nextIds[index])
         if (!unchanged) {
           // The question row is locked above; replacing only its links is atomic
-          // with the dictionary resolution and the rest of this update.
+          // with the existing-ID validation and the rest of this update.
           await connection.execute(`DELETE FROM ${linksTable} WHERE question_id = ?`, [id])
           await insertLinks(connection, id, knowledgePoints)
           await connection.execute(`UPDATE ${qualifiedTable} SET updated_at = CURRENT_TIMESTAMP(3) WHERE id = ?`, [id])
@@ -200,27 +202,99 @@ export function createQuestionStore(config) {
   }
 
   async function listKnowledgePoints(input = {}, signal) {
-    const { query, limit } = normalizeKnowledgePointList(input)
+    const { limit, offset } = normalizeKnowledgePointList(input)
     signal?.throwIfAborted()
     await ensureSchema()
     signal?.throwIfAborted()
+    let connection
     try {
-      const where = query === null ? '' : 'WHERE LOCATE(?, name) > 0'
-      const filter = query === null ? [] : [query]
-      const [rows] = await pool.execute(
-        `SELECT id, name FROM ${pointsTable} ${where} ORDER BY name ASC, id ASC LIMIT ${limit}`,
-        filter,
+      connection = await pool.getConnection()
+      await connection.beginTransaction()
+      // Read total and page from one consistent snapshot. limit/offset are
+      // validated integers, not user-supplied SQL fragments.
+      const [counts] = await connection.execute(`SELECT COUNT(*) AS total FROM ${pointsTable}`)
+      const [rows] = await connection.execute(
+        `SELECT id, name FROM ${pointsTable} ORDER BY id ASC LIMIT ${limit} OFFSET ${offset}`,
       )
-      const [counts] = await pool.execute(`SELECT COUNT(*) AS total FROM ${pointsTable} ${where}`, filter)
+      await connection.commit()
+      const total = Number(counts[0].total)
+      const nextOffset = offset + rows.length
+      const hasMore = nextOffset < total
       return Object.freeze({
         ok: true,
         knowledgePoints: Object.freeze(rows.map(row => Object.freeze({ id: Number(row.id), name: String(row.name) }))),
         count: rows.length,
-        total: Number(counts[0].total),
+        total,
+        nextOffset: hasMore ? nextOffset : null,
+        hasMore,
       })
     } catch (error) {
+      if (connection !== undefined) try { await connection.rollback() } catch { /* The original failure remains authoritative. */ }
       if (isPassThrough(error)) throw error
       throw mathStorageError('考点字典', '读取', error)
+    } finally {
+      connection?.release()
+    }
+  }
+
+  /**
+   * Explicitly add one canonical dictionary name. This is the only question
+   * store write that inserts a knowledge_points row; save/update never do.
+   */
+  async function createKnowledgePoint(input, signal) {
+    const name = normalizeKnowledgePointName(input)
+    signal?.throwIfAborted()
+    await ensureSchema()
+    signal?.throwIfAborted()
+    let connection
+    try {
+      connection = await pool.getConnection()
+      await connection.beginTransaction()
+      // The unique index guards concurrent first insertions of a name. A
+      // duplicate-key failure rolls back only this INSERT statement, not the
+      // transaction, and lets us read the canonical row that already won.
+      // INSERT IGNORE or affectedRows cannot distinguish a real insert when
+      // the driver has CLIENT_FOUND_ROWS enabled; an explicit duplicate does.
+      let id
+      let created
+      let row
+      try {
+        const [result] = await connection.execute(
+          `INSERT INTO ${pointsTable} (name) VALUES (?)`,
+          [name],
+        )
+        id = Number(result.insertId)
+        if (!Number.isSafeInteger(id) || id < 1) throw new Error('MySQL 返回了无效的考点记录 id。')
+        created = true
+      } catch (error) {
+        if (error?.code !== 'ER_DUP_ENTRY') throw error
+        created = false
+        const [existing] = await connection.execute(
+          `SELECT id, name FROM ${pointsTable} WHERE name = ? ORDER BY id ASC LIMIT 1`,
+          [name],
+        )
+        if (existing.length !== 1) throw new Error(`考点名称 ${name} 与唯一索引冲突，但无法读回规范记录。`, { cause: error })
+        row = existing[0]
+        id = Number(row.id)
+        if (!Number.isSafeInteger(id) || id < 1) throw new Error('MySQL 返回了无效的考点记录 id。')
+      }
+      if (row === undefined) {
+        const [rows] = await connection.execute(`SELECT id, name FROM ${pointsTable} WHERE id = ?`, [id])
+        if (rows.length === 0) throw new Error(`刚解析的考点 #${id} 无法从字典读回。`)
+        row = rows[0]
+      }
+      await connection.commit()
+      return Object.freeze({
+        ok: true,
+        created,
+        knowledgePoint: Object.freeze({ id: Number(row.id), name: String(row.name) }),
+      })
+    } catch (error) {
+      if (connection !== undefined) try { await connection.rollback() } catch { /* The original failure remains authoritative. */ }
+      if (isPassThrough(error)) throw error
+      throw mathStorageError('考点字典', '创建', error)
+    } finally {
+      connection?.release()
     }
   }
 
@@ -231,5 +305,5 @@ export function createQuestionStore(config) {
     await pool.end()
   }
 
-  return Object.freeze({ saveQuestion, updateQuestion, listKnowledgePoints, ensureSchema, close, qualifiedTable, get closed() { return closed } })
+  return Object.freeze({ saveQuestion, updateQuestion, listKnowledgePoints, createKnowledgePoint, ensureSchema, close, qualifiedTable, get closed() { return closed } })
 }

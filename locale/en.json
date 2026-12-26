@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Math",
-    "description": "Enables a rigorous, adaptive Kaoyan mathematics tutor only in workspaces whose title starts with math by default. Saves questions in local MySQL, linking each optional error reason through error_reason_id and each of its multiple knowledge points through a junction table to reusable dictionaries; persists study plans and learning records. Counts record rows only: no durations, accuracy, or task completion rates. Disable the plugin to restore the default assistant everywhere."
+    "description": "Enables a rigorous, adaptive Kaoyan mathematics tutor only in workspaces whose title starts with math by default. Saves questions in local MySQL with an error-reason dictionary foreign key. Existing knowledge points are read page by page and reused by ID; missing canonical points are created separately, and questions accept only existing point IDs through a many-to-many junction. Persists study plans and learning records; counts rows only, with no durations, accuracy, or task completion rates. Disable the plugin to restore the default assistant everywhere."
   }
 }

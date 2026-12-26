@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path'
 import { apply, inject, name } from '../index.js'
 import { buildPrompt, DEFAULT_CONFIG, normalizeConfig } from '../prompt.js'
 import { isInMathWorkspace, matchesWorkspaceTitle } from '../workspace.js'
-import { SAVE_QUESTION_TOOL, UPDATE_QUESTION_TOOL, LIST_KNOWLEDGE_POINTS_TOOL, createWorkspaceToolSource } from '../question-tools.js'
+import { SAVE_QUESTION_TOOL, UPDATE_QUESTION_TOOL, LIST_KNOWLEDGE_POINTS_TOOL, CREATE_KNOWLEDGE_POINT_TOOL, createWorkspaceToolSource } from '../question-tools.js'
 import { PLAN_TOOLS, STATISTIC_TOOLS } from '../study-tools.js'
 
 const packageDir = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -185,20 +185,21 @@ test('registers dynamic eligibility and recovers when the title or membership ch
   const inside = { session: { id: 'session-in' } }
   const outside = { session: { id: 'session-out' } }
   const registeredTools = [
-    SAVE_QUESTION_TOOL, UPDATE_QUESTION_TOOL, LIST_KNOWLEDGE_POINTS_TOOL,
+    SAVE_QUESTION_TOOL, UPDATE_QUESTION_TOOL, LIST_KNOWLEDGE_POINTS_TOOL, CREATE_KNOWLEDGE_POINT_TOOL,
     PLAN_TOOLS.create, PLAN_TOOLS.update, PLAN_TOOLS.get, PLAN_TOOLS.list,
     STATISTIC_TOOLS.record, STATISTIC_TOOLS.update, STATISTIC_TOOLS.void, STATISTIC_TOOLS.list, STATISTIC_TOOLS.summary,
   ]
-  assert.equal(new Set(registeredTools).size, 12)
+  assert.equal(new Set(registeredTools).size, 13)
   assert.deepEqual(includes[0].getAll(inside).map(t => t.name), registeredTools)
   assert.deepEqual(includes[0].getAll(outside), [])
   await assert.rejects(() => includes[0].get(SAVE_QUESTION_TOOL, inside).execute(
-    { question: 'q', correctAnswer: 'a', analysis: 'p', knowledgePoints: ['k'] },
+    { question: 'q', correctAnswer: 'a', analysis: 'p', knowledgePoints: [1] },
     { agent: inside, signal: new AbortController().signal },
   ), /存储已关闭/)
   await assert.rejects(() => includes[0].get(PLAN_TOOLS.list, inside).execute({}, { agent: inside, signal: new AbortController().signal }), /学习计划存储已关闭/)
   await assert.rejects(() => includes[0].get(STATISTIC_TOOLS.summary, inside).execute({}, { agent: inside, signal: new AbortController().signal }), /学习统计存储已关闭/)
   await assert.rejects(() => includes[0].get(LIST_KNOWLEDGE_POINTS_TOOL, inside).execute({}, { agent: inside, signal: new AbortController().signal }), /存储已关闭/)
+  await assert.rejects(() => includes[0].get(CREATE_KNOWLEDGE_POINT_TOOL, inside).execute({ name: '新考点' }, { agent: inside, signal: new AbortController().signal }), /存储已关闭/)
   assert.deepEqual(orders, ['DEPLOYMENT_PERSONA_PREFIX'])
   assert.equal(registrations.length, 1)
   const section = registrations[0]
@@ -239,11 +240,19 @@ test('teacher prompt makes question persistence and nullable mistake fields expl
   assert.doesNotMatch(prompt, /输出完整解析.*才能入库/)
   assert.match(prompt, /直接存入 `math_questions\.error_reason_id` 外键列/)
   assert.match(prompt, /错题表的错因外键为 `error_reason_id = NULL`/)
-  assert.match(prompt, /`knowledgePoints` 是必填的考点名称数组/)
+  assert.match(prompt, /`knowledgePoints` 是必填的已有考点 ID 正整数数组/)
   assert.match(prompt, /math_list_knowledge_points/)
-  assert.match(prompt, /中间表把该题关联到实际考点 ID/)
-  assert.match(prompt, /整题考点集合的替换而非追加/)
-  assert.doesNotMatch(prompt, /`knowledgePoint` 保存具体考点/)
+  assert.match(prompt, /只返回规范考点的 `\{ id, name \}`/)
+  assert.match(prompt, /hasMore=false.*已读完当前字典/)
+  assert.match(prompt, /同一个数学概念的别称、缩写或不同表述应复用已有规范考点的 ID/)
+  assert.match(prompt, /相关但不相同的概念、一般与特殊方法、包含与被包含或不同考查环节不要硬合并/)
+  assert.match(prompt, /才调用 `math_create_knowledge_point` 单独创建/)
+  assert.match(prompt, /`math_save_question` 与 `math_update_question` 只接受已有正整数考点 ID 数组/)
+  assert.match(prompt, /保存或更新题目不会自动按名称新增考点/)
+  assert.match(prompt, /替换整题当前考点集合而非追加/)
+  assert.match(prompt, /错因字典仍按原文复用或新增，与考点的 ID-only 流程不同/)
+  assert.match(prompt, /math_list_knowledge_points/)
+  assert.doesNotMatch(prompt, /考点名称数组|按名称复用或新增 `knowledge_points`/)
 })
 
 test('matches the literal, case-sensitive prefix only against the workspace title', () => {
@@ -273,7 +282,7 @@ test('matches the literal, case-sensitive prefix only against the workspace titl
 test('manifest, locales, patch and icon are complete and internally consistent', () => {
   const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'))
   assert.equal(manifest.name, '@local/math')
-  assert.equal(manifest.version, '0.6.0')
+  assert.equal(manifest.version, '0.7.0')
   assert.equal(manifest.dsh.bundle.patch, './cordis.patch.yml')
   assert.equal(manifest.exports['.'], './index.js')
   assert.equal(manifest.exports['./icon'], './icon.svg')

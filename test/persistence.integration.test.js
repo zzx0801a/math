@@ -7,8 +7,8 @@ import mysql from 'mysql2/promise'
 import { normalizeConfig } from '../prompt.js'
 import { normalizeNewQuestion, normalizeQuestionUpdate } from '../question-validation.js'
 import { createQuestionStore } from '../question-store.js'
-import { createQuestionTools, SAVE_QUESTION_TOOL, UPDATE_QUESTION_TOOL, LIST_KNOWLEDGE_POINTS_TOOL } from '../question-tools.js'
-import { normalizeKnowledgePoints, normalizeKnowledgePointList, KNOWLEDGE_POINT_LIMITS } from '../knowledge-points.js'
+import { createQuestionTools, SAVE_QUESTION_TOOL, UPDATE_QUESTION_TOOL, LIST_KNOWLEDGE_POINTS_TOOL, CREATE_KNOWLEDGE_POINT_TOOL } from '../question-tools.js'
+import { normalizeKnowledgePoints, normalizeKnowledgePointName, normalizeKnowledgePointList, KNOWLEDGE_POINT_LIMITS } from '../knowledge-points.js'
 
 const dbConfig = normalizeConfig({
   host: '127.0.0.1', port: 3306, user: 'root', password: '1234',
@@ -35,12 +35,14 @@ function runMigrationSql(database, sql) {
   return result
 }
 
-const base = Object.freeze({
+const base = {
   question: '求曲线 $y=x^2$ 与直线 $y=x$ 围成区域的面积。',
   correctAnswer: '1/6',
   analysis: '两交点横坐标为 0、1；在 (0,1) 上 x ≥ x²，故面积 = ∫₀¹(x−x²)dx = 1/6。',
-  knowledgePoints: ['定积分求平面图形面积', '定积分计算'],
-})
+  // Filled with real existing IDs from the explicit create calls in test.before.
+  knowledgePoints: [],
+}
+let basePoints
 
 const linkRows = async id => (await admin.query(
   `SELECT q.id, q.name FROM ${testDb}.question_knowledge_points qkp JOIN ${testDb}.knowledge_points q ON q.id = qkp.knowledge_point_id WHERE qkp.question_id = ? ORDER BY q.id`, [id],
@@ -67,6 +69,13 @@ test.before(async () => {
   const [existing] = await admin.query('SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?', [dbConfig.database])
   assert.equal(existing.length, 0, 'test database name must be fresh')
   store = createQuestionStore(dbConfig)
+  const area = await store.createKnowledgePoint({ name: '定积分求平面图形面积' })
+  const calc = await store.createKnowledgePoint({ name: '定积分计算' })
+  assert.equal(area.created, true)
+  assert.equal(calc.created, true)
+  assert.deepEqual([area.knowledgePoint.id, calc.knowledgePoint.id], [1, 2])
+  basePoints = Object.freeze([area.knowledgePoint, calc.knowledgePoint])
+  base.knowledgePoints = Object.freeze(basePoints.map(point => point.id))
 })
 
 test.after(async () => {
@@ -106,25 +115,42 @@ test('normalization: fresh questions may omit nullable error details; paired upd
     assert.throws(() => normalizeNewQuestion({ ...base, [field]: null }), /必须是字符串/)
   }
   // The retired singular field is rejected, and the required replacement must
-  // be a nonempty array of names (not an ID/list string).
+  // be a nonempty array of existing positive integer dictionary IDs.
   assert.throws(() => normalizeNewQuestion({ question: base.question, correctAnswer: base.correctAnswer, analysis: base.analysis, knowledgePoint: 'old' }), /不支持的字段.*knowledgePoint/)
   const { knowledgePoints: _requiredPoints, ...withoutPoints } = base
   assert.throws(() => normalizeNewQuestion(withoutPoints), /knowledgePoints/)
-  for (const bad of [null, undefined, '考点', '1,2', 123, {}, [123], [null], ['', '  '], ['\n\t'], [], [{}], ['a', 1], Array(11).fill('考点'), ['x'.repeat(256)]]) {
-    assert.throws(() => normalizeKnowledgePoints(bad), /knowledgePoints|考点|255|1 到 10/)
+  const invalidArrays = [
+    null, undefined, '1', '1,2', '定积分计算', 123, {}, { 0: 1 },
+    [null], [undefined], [''], ['1'], ['定积分计算'], [{ id: 1 }], [true], [1, '2'], [1, null],
+    [0], [0, 1], [-1], [1.5], [NaN], [Infinity], [4294967296], [Number.MAX_SAFE_INTEGER + 1], [], Array(11).fill(1),
+  ]
+  for (const bad of invalidArrays) {
+    assert.throws(() => normalizeKnowledgePoints(bad), /knowledgePoints|考点|1 到 10|正整数 ID|不能是名称|1–4294967295/)
   }
-  assert.deepEqual(normalizeKnowledgePoints(['  定积分  ', '定积分', '定积分 ']), ['定积分', '定积分', '定积分'])
-  assert.equal(normalizeKnowledgePoints(['x'.repeat(255)])[0].length, 255)
-  assert.deepEqual(normalizeKnowledgePoints(Array.from({ length: 10 }, (_, i) => `考点${i}`)), Array.from({ length: 10 }, (_, i) => `考点${i}`))
-  for (const bad of [null, [], 'query', 1, { query: 3 }, { query: 'x'.repeat(256) }, { limit: 0 }, { limit: 51 }, { limit: '10' }, { other: 1 }]) {
-    assert.throws(() => normalizeKnowledgePointList(bad), /考点列表|query|limit|不支持/)
+  assert.deepEqual(normalizeKnowledgePoints([2, 1, 2, 1]), [1, 2])
+  assert.ok(Object.isFrozen(normalizeKnowledgePoints([2, 1])))
+  assert.deepEqual(normalizeKnowledgePoints([4294967295]), [4294967295])
+  assert.deepEqual(normalizeKnowledgePoints(Array.from({ length: 10 }, () => 7)), [7])
+  // Only the standalone creation operation trims one canonical name.
+  assert.equal(normalizeKnowledgePointName({ name: '  定积分计算  ' }), '定积分计算')
+  assert.equal(normalizeKnowledgePointName({ name: 'R²' }), 'R²')
+  const name255 = '考'.repeat(253) + '😀'
+  assert.equal(name255.length, 255)
+  assert.equal(normalizeKnowledgePointName({ name: ` ${name255} ` }), name255)
+  assert.throws(() => normalizeKnowledgePointName({ name: '   ' }), /不能为空/)
+  assert.throws(() => normalizeKnowledgePointName({ name: 'x'.repeat(256) }), /255/)
+  for (const bad of [null, undefined, [], '新考点', 12, {}, { name: 3 }, { name: ['新考点'] }, { name: null }, { name: '新考点', id: 2 }, { name: '新考点', knowledgePoints: [1] }]) {
+    assert.throws(() => normalizeKnowledgePointName(bad), /新建考点|name|不支持/)
   }
-  assert.deepEqual(normalizeKnowledgePointList(), { query: null, limit: 20 })
-  assert.deepEqual(normalizeKnowledgePointList({ query: '  积分  ', limit: 50 }), { query: '积分', limit: 50 })
-  assert.deepEqual(normalizeKnowledgePointList({ query: '   ' }), { query: null, limit: 20 })
+  for (const bad of [null, [], 'query', 1, { query: 3 }, { query: '积分' }, { limit: 0 }, { limit: 101 }, { limit: '10' }, { limit: 1.5 }, { offset: -1 }, { offset: 1.5 }, { offset: '0' }, { offset: null }, { other: 1 }]) {
+    assert.throws(() => normalizeKnowledgePointList(bad), /考点列表|offset|limit|不支持/)
+  }
+  assert.deepEqual(normalizeKnowledgePointList(), { limit: 50, offset: 0 })
+  assert.deepEqual(normalizeKnowledgePointList({ limit: 1, offset: 0 }), { limit: 1, offset: 0 })
+  assert.deepEqual(normalizeKnowledgePointList({ limit: 100, offset: 123456 }), { limit: 100, offset: 123456 })
   assert.throws(() => normalizeQuestionUpdate({ id: 1, knowledgePoint: '旧字段' }), /不支持的字段/)
   assert.throws(() => normalizeQuestionUpdate({ id: 1, knowledgePoints: '单个名称或1,2' }), /数组/)
-  assert.deepEqual(normalizeQuestionUpdate({ id: 1, knowledgePoints: [' A ', 'A', 'B'] }), { id: 1, patch: { knowledgePoints: ['A', 'A', 'B'] } })
+  assert.deepEqual(normalizeQuestionUpdate({ id: 1, knowledgePoints: [2, 1, 2] }), { id: 1, patch: { knowledgePoints: [1, 2] } })
   assert.equal(KNOWLEDGE_POINT_LIMITS.perQuestion, 10)
   assert.throws(() => normalizeNewQuestion({ ...base, question: 'x'.repeat(100_001) }), /100000/)
   assert.throws(() => normalizeNewQuestion({ ...base, errorTime: 'now' }), /不支持的字段/)
@@ -136,9 +162,13 @@ test('normalization: fresh questions may omit nullable error details; paired upd
 })
 
 test('inserts, appends mistake details, updates a single row, and stores true SQL NULLs', async () => {
-  // Wait for automatic schema setup by saving the first question without errors.
+  // The first save lazily creates only the remaining two tables. The dictionary
+  // and its two IDs were inserted explicitly in before; saves insert no rows there.
+  const secondPoint = (await store.createKnowledgePoint({ name: '等价无穷小' })).knowledgePoint
+  const dictionaryBeforeSave = await admin.query(`SELECT * FROM ${testDb}.knowledge_points ORDER BY id`)
   const first = await store.saveQuestion({ ...base, question: '  ' + base.question + '  ' })
-  const second = await store.saveQuestion({ ...base, question: '第二题：求 $\\lim_{x\\to 0}\\frac{\\sin x}{x}$。', correctAnswer: '1', analysis: '利用等价无穷小。', knowledgePoints: ['等价无穷小'] })
+  const second = await store.saveQuestion({ ...base, question: '第二题：求 $\\lim_{x\\to 0}\\frac{\\sin x}{x}$。', correctAnswer: '1', analysis: '利用等价无穷小。', knowledgePoints: [secondPoint.id] })
+  assert.deepEqual((await admin.query(`SELECT * FROM ${testDb}.knowledge_points ORDER BY id`))[0], dictionaryBeforeSave[0], 'saving questions never inserts/modifies dictionary rows')
   await store.ensureSchema()
   const [allTables] = await admin.query(`SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME`, [dbConfig.database])
   assert.deepEqual(allTables.map(t => t.TABLE_NAME), ['error_reason', 'knowledge_points', 'math_questions', 'question_knowledge_points'])
@@ -150,10 +180,12 @@ test('inserts, appends mistake details, updates a single row, and stores true SQ
   const [oldIndex] = await admin.query(`SELECT COUNT(*) AS n FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'math_questions' AND INDEX_NAME = 'idx_math_questions_knowledge_point'`, [dbConfig.database])
   assert.equal(Number(oldIndex[0].n), 0)
   assert.ok(first.knowledgePoints.length === 2 && second.knowledgePoints.length === 1)
-  assert.deepEqual(first.knowledgePoints.map(point => point.name), base.knowledgePoints)
+  assert.deepEqual(first.knowledgePoints, basePoints)
+  assert.deepEqual(second.knowledgePoints, [secondPoint])
   assert.ok(first.knowledgePoints.every(point => Number.isSafeInteger(point.id) && point.id > 0))
   assert.deepEqual(await linkRows(first.id), first.knowledgePoints)
   assert.deepEqual(await linkRows(second.id), second.knowledgePoints)
+  assert.equal(second.knowledgePoints[0].id, 3)
   const [pointColumns] = await admin.query(`SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, EXTRA FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'knowledge_points' ORDER BY ORDINAL_POSITION`, [dbConfig.database])
   assert.deepEqual(pointColumns.map(c => c.COLUMN_NAME), ['id', 'name'])
   assert.equal(pointColumns[0].COLUMN_TYPE, 'int unsigned')
@@ -230,11 +262,15 @@ test('inserts, appends mistake details, updates a single row, and stores true SQ
 })
 
 test('preserves UTF-8, emoji, LaTeX backslashes, line breaks, quotes and NULL clearing; rejects injection safely', async () => {
+  const trickyNames = ['不定积分', '定积分的计算', "引号'与\\反斜杠；😀"]
+  // The new canonical dictionary names are created explicitly, separate from saving.
+  const trickyPoints = []
+  for (const name of trickyNames) trickyPoints.push((await store.createKnowledgePoint({ name })).knowledgePoint)
   const tricky = {
     question: "设 $f'(x)=x^2$，求 $\\int_0^1 f(x)\\,dx$。\n注意：'单引号' 与 \"双引号\" 均属于题面；😀",
     correctAnswer: '$\\frac{1}{12}+C$',
     analysis: '第一行：求原函数。\n第二行：代入上下限。\r\n保留制表符\t。',
-    knowledgePoints: ['不定积分', '定积分的计算', "引号'与\\反斜杠；😀"],
+    knowledgePoints: trickyPoints.map(point => point.id),
     wrongAnswer: '$-1$；符号写反',
     errorReason: "漏写任意常数 C 的同类错误？不是；应为 '符号错误'。",
   }
@@ -244,7 +280,7 @@ test('preserves UTF-8, emoji, LaTeX backslashes, line breaks, quotes and NULL cl
   assert.equal(rows[0].correct_answer, tricky.correctAnswer)
   assert.equal(rows[0].analysis, tricky.analysis)
   assert.deepEqual(await linkRows(stored.id), stored.knowledgePoints)
-  assert.deepEqual(stored.knowledgePoints.map(point => point.name), tricky.knowledgePoints)
+  assert.deepEqual(stored.knowledgePoints, trickyPoints)
   assert.equal(rows[0].wrong_answer, tricky.wrongAnswer)
   assert.equal(rows[0].error_reason_id, stored.errorReasonId)
   const cleared = await store.updateQuestion({ id: stored.id, wrongAnswer: null, errorReason: null })
@@ -256,10 +292,14 @@ test('preserves UTF-8, emoji, LaTeX backslashes, line breaks, quotes and NULL cl
   assert.equal(again[0].error_reason_id, null)
   // Attempt SQL injection only as bound data, and confirm the schema is unharmed.
   const inject = "x'); DROP TABLE math_questions; --"
-  const value = await store.saveQuestion({ ...base, question: '注入文本只当数据', knowledgePoints: [inject, "另一个'); DELETE FROM question_knowledge_points; --"], wrongAnswer: inject, errorReason: inject })
+  const safePointNames = [inject, "另一个'); DELETE FROM question_knowledge_points; --"]
+  const safePoints = []
+  for (const name of safePointNames) safePoints.push((await store.createKnowledgePoint({ name })).knowledgePoint)
+  const value = await store.saveQuestion({ ...base, question: '注入文本只当数据', knowledgePoints: safePoints.map(point => point.id), wrongAnswer: inject, errorReason: inject })
   const [check] = await admin.query(`SELECT wrong_answer, error_reason_id FROM ${testDb}.math_questions WHERE id = ?`, [value.id])
   assert.equal(check[0].wrong_answer, inject)
-  assert.deepEqual((await linkRows(value.id)).map(p => p.name), [inject, "另一个'); DELETE FROM question_knowledge_points; --"])
+  assert.deepEqual(value.knowledgePoints, safePoints)
+  assert.deepEqual((await linkRows(value.id)).map(p => p.name).sort(), [...safePointNames].sort())
   assert.equal(value.knowledgePoints.length, 2)
   assert.equal(check[0].error_reason_id, value.errorReasonId)
   assert.equal(value.errorReasonId !== null, true)
@@ -272,7 +312,7 @@ test('preserves UTF-8, emoji, LaTeX backslashes, line breaks, quotes and NULL cl
 test('tool layer writes only in a matching workspace and returns real persisted id/time', async () => {
   const isAllowed = agent => workspaces.some(w => w.title.startsWith('math') && w.sessionIds.includes(agent?.session?.id))
   const tools = createQuestionTools(store, isAllowed, 'math')
-  assert.deepEqual(tools.map(t => t.name), [SAVE_QUESTION_TOOL, UPDATE_QUESTION_TOOL, LIST_KNOWLEDGE_POINTS_TOOL])
+  assert.deepEqual(tools.map(t => t.name), [SAVE_QUESTION_TOOL, UPDATE_QUESTION_TOOL, LIST_KNOWLEDGE_POINTS_TOOL, CREATE_KNOWLEDGE_POINT_TOOL])
   for (const tool of tools) {
     await assert.rejects(() => tool.execute({}, execFor(deniedAgent)), /仅在名称以 math 开头的工作区/)
   }
@@ -299,85 +339,130 @@ test('tool layer writes only in a matching workspace and returns real persisted 
   const [finalReason] = await admin.query(`SELECT reason FROM ${testDb}.error_reason WHERE id = ?`, [finalRows[0].error_reason_id])
   assert.equal(finalReason[0].reason, '漏乘系数 1/2')
   assert.deepEqual(updated.knowledgePoints, value.knowledgePoints)
+  // The two base entries, three tricky names and two SQL-like names are already
+  // present: save/update above added no canonical entries.
   const beforeLookup = await count('knowledge_points')
-  // Two base names, two names from the tricky question, plus the two SQL-like text names.
   assert.equal(beforeLookup, 8)
-  const listResult = await listPoints.execute({ query: '积分' }, execFor(allowedAgent))
-  // base dictionary entries containing 积分 plus names introduced by the tricky and injection questions.
-  assert.ok(listResult.total >= 2)
-  assert.ok(listResult.knowledgePoints.some(p => p.name === '定积分计算'))
-  assert.ok(listResult.knowledgePoints.some(p => p.name === '定积分求平面图形面积'))
-  assert.equal(listResult.knowledgePoints.every(p => p.name.includes('积分')), true)
-  assert.match(listPoints.output.render({}, listResult)[0].text, new RegExp(`共 ${listResult.total} 个`))
-  const broad = await listPoints.execute({ query: '定积分', limit: 2 }, execFor(allowedAgent))
-  assert.equal(broad.knowledgePoints.length, 2)
-  assert.equal(broad.count, 2)
-  assert.ok(broad.total >= 2)
-  const noMatch = await listPoints.execute({ query: '不存在的名称' }, execFor(allowedAgent))
-  assert.equal(noMatch.total, 0)
-  assert.match(listPoints.output.render({}, noMatch)[0].text, /没有符合条件/)
+  const listResult = await listPoints.execute({}, execFor(allowedAgent))
+  assert.equal(listResult.total, 8)
+  assert.deepEqual(listResult.knowledgePoints.map(point => point.id), [1, 2, 3, 4, 5, 6, 7, 8])
+  assert.deepEqual(listResult.knowledgePoints.slice(0, 3), [...basePoints, { id: 3, name: '等价无穷小' }])
+  assert.equal(listResult.hasMore, false)
+  assert.equal(listResult.nextOffset, null)
+  assert.match(listPoints.output.render({}, listResult)[0].text, /共 8 条/)
+  const page = await listPoints.execute({ limit: 3, offset: 0 }, execFor(allowedAgent))
+  assert.deepEqual(page.knowledgePoints.map(point => point.id), [1, 2, 3])
+  assert.equal(page.total, 8)
+  assert.equal(page.count, 3)
+  assert.equal(page.hasMore, true)
+  assert.equal(page.nextOffset, 3)
+  assert.match(listPoints.output.render({}, page)[0].text, /hasMore=true.*offset=3/)
+  const tail = await listPoints.execute({ limit: 3, offset: page.nextOffset }, execFor(allowedAgent))
+  assert.deepEqual(tail.knowledgePoints.map(point => point.id), [4, 5, 6])
+  assert.equal(tail.nextOffset, 6)
+  const last = await listPoints.execute({ limit: 3, offset: tail.nextOffset }, execFor(allowedAgent))
+  assert.deepEqual(last.knowledgePoints.map(point => point.id), [7, 8])
+  assert.equal(last.hasMore, false)
+  assert.equal(last.nextOffset, null)
+  const emptyTail = await listPoints.execute({ limit: 5, offset: 99 }, execFor(allowedAgent))
+  assert.deepEqual(emptyTail.knowledgePoints, [])
+  assert.equal(emptyTail.total, 8)
+  assert.equal(emptyTail.count, 0)
+  assert.equal(emptyTail.hasMore, false)
+  assert.equal(emptyTail.nextOffset, null)
+  // Listing never changes the dictionary. A text name submitted as an existing-ID list is rejected.
   await assert.rejects(() => listPoints.execute({ query: '积分' }, execFor(deniedAgent)), /仅在名称以 math 开头的工作区/)
+  const createPoint = tools.find(tool => tool.name === CREATE_KNOWLEDGE_POINT_TOOL)
+  await assert.rejects(() => createPoint.execute({ name: '不允许在范围外创建' }, execFor(deniedAgent)), /仅在名称以 math 开头的工作区/)
+  assert.equal(await count('knowledge_points'), beforeLookup)
 })
 
-test('knowledge-point dictionary and junction: reuse, dedupe, 255-char names, text fidelity, replacement, isolation and restrictions', async () => {
-  const p1 = await store.saveQuestion({ ...base, question: '多考点题一', knowledgePoints: ['  定积分计算 ', '定积分计算', '定积分的应用'] })
-  // Duplicate names within one request resolve to one dictionary ID and one link.
-  assert.equal(p1.knowledgePoints.length, 2)
-  const p2 = await store.saveQuestion({ ...base, question: '多考点题二', knowledgePoints: ['定积分计算', ' 换元积分法 '] })
-  const p3 = await store.saveQuestion({ ...base, question: '多考点题三', knowledgePoints: ['牛顿-莱布尼茨公式'] })
-  assert.equal(p1.knowledgePoints.find(p => p.name === '定积分计算').id, p2.knowledgePoints.find(p => p.name === '定积分计算').id)
+test('knowledge-point dictionary and junction: explicit single-name creation, ID-only reuse, dedupe, 255-char names, fidelity, replacement, isolation and restrictions', async () => {
+  const beforeDictionary = await count('knowledge_points')
+  const created = []
+  for (const name of ['  定积分的几何应用 ', '定积分的物理应用', '换元积分法', '牛顿-莱布尼茨公式']) {
+    const result = await store.createKnowledgePoint({ name })
+    assert.equal(result.created, true)
+    assert.equal(result.knowledgePoint.name, name.trim())
+    assert.equal(result.ok, true)
+    created.push(result.knowledgePoint)
+  }
+  const [calc, application, substitution, newton] = created
+  assert.deepEqual(created.map(point => point.id), [9, 10, 11, 12])
+  assert.equal(await count('knowledge_points'), beforeDictionary + 4)
+  // Only explicit create resolves names. Saving accepts IDs and never mutates the dictionary.
+  const p1 = await store.saveQuestion({ ...base, question: '多考点题一', knowledgePoints: [application.id, calc.id, application.id] })
+  assert.deepEqual(p1.knowledgePoints, [calc, application])
+  const p2 = await store.saveQuestion({ ...base, question: '多考点题二', knowledgePoints: [substitution.id, calc.id, substitution.id] })
+  const p3 = await store.saveQuestion({ ...base, question: '多考点题三', knowledgePoints: [newton.id] })
   assert.notEqual(p1.id, p2.id)
+  assert.equal(await count('knowledge_points'), beforeDictionary + 4, 'saves do not add duplicate or alias dictionary rows')
+  assert.deepEqual(p1.knowledgePoints.map(point => point.id), [calc.id, application.id])
+  assert.deepEqual(p2.knowledgePoints.map(point => point.id), [calc.id, substitution.id])
+  assert.deepEqual(await linkRows(p1.id), p1.knowledgePoints)
+  assert.deepEqual(await linkRows(p2.id), p2.knowledgePoints)
+  assert.deepEqual(await linkRows(p3.id), p3.knowledgePoints)
+  assert.equal((await admin.query(`SELECT COUNT(*) AS n FROM ${testDb}.question_knowledge_points WHERE question_id = ?`, [p1.id]))[0][0].n, 2, 'duplicate IDs never create duplicate links')
   const originalLinksP1 = await linkRows(p1.id)
   const originalLinksP2 = await linkRows(p2.id)
   const originalLinksP3 = await linkRows(p3.id)
-  const beforeDictionary = await count('knowledge_points')
-  assert.equal(new Set([...p1.knowledgePoints, ...p2.knowledgePoints, ...p3.knowledgePoints].map(p => p.id)).size, 4)
-  assert.equal(beforeDictionary, 11, 'earlier fixtures added seven plus these four new unique names')
   const originalBefore = (await admin.query(`SELECT * FROM ${testDb}.math_questions WHERE id = ?`, [p1.id]))[0][0]
+  for (const [bad, pattern] of [
+    ['  定积分计算 ', /数组/], ['8', /数组/], ['8,9', /数组/], [null, /数组/], [[], /1 到 10/],
+    [[8, null], /正整数 ID/], [['8'], /正整数 ID/], [[8, '9'], /正整数 ID/], [[8, {}], /正整数 ID/],
+    [[8, 2_000_000_000], /不存在于 knowledge_points/], [[2_000_000_000, 2_000_000_001], /不存在于/],
+    [[0], /正整数 ID/], [[-8], /正整数 ID/], [[8.5], /正整数 ID/], [[4_294_967_296], /正整数 ID/], [Array(11).fill(8), /1 到 10/],
+  ]) {
+    await assert.rejects(() => store.saveQuestion({ ...base, question: '不应保存的错误考点引用', knowledgePoints: bad }), pattern)
+    await assert.rejects(() => store.updateQuestion({ id: p1.id, analysis: '不应写入的部分更新', knowledgePoints: bad }), pattern)
+  }
+  assert.equal(await count('knowledge_points'), beforeDictionary + 4, 'failed saves/updates create no dictionary entries')
+  assert.equal(await count('math_questions'), 8, 'rejected saves add no question')
+  assert.deepEqual(await linkRows(p1.id), originalLinksP1)
+  assert.deepEqual(await linkRows(p2.id), originalLinksP2)
+  assert.deepEqual(await linkRows(p3.id), originalLinksP3)
+  assert.equal((await admin.query(`SELECT analysis FROM ${testDb}.math_questions WHERE id = ?`, [p1.id]))[0][0].analysis, originalBefore.analysis)
 
-  // Names are collation case/accent-insensitive keys; trailing space is trimmed.
-  // Punctuation/fullwidth/translation variants stay separate unless deliberately normalized by the caller.
-  const cased = await store.saveQuestion({ ...base, question: '大小写与重音字典测试', knowledgePoints: ['Sign Error'] })
-  // Latin case is folded; an accent difference keeps a separate canonical name
-  // when given as the only name, and exact duplicates in a request share one id.
-  const accent1 = await store.saveQuestion({ ...base, question: '重音字典原写法', knowledgePoints: ['Résumé Test'] })
-  const accent2 = await store.saveQuestion({ ...base, question: '重音字典原写法复用', knowledgePoints: ['Résumé Test'] })
-  assert.deepEqual(accent2.knowledgePoints.map(p => p.id), accent1.knowledgePoints.map(p => p.id))
-  const lowerOnly = await store.saveQuestion({ ...base, question: '仅小写变体', knowledgePoints: ['sign error'] })
-  assert.deepEqual(lowerOnly.knowledgePoints.map(p => p.id), [cased.knowledgePoints[0].id])
-  const mixedDuplicate = await store.saveQuestion({ ...base, question: '大小写等价的重复名称', knowledgePoints: ['Resume Test', 'resume test'] })
-  assert.equal(mixedDuplicate.knowledgePoints.length, 1)
-  assert.equal(mixedDuplicate.knowledgePoints[0].name, 'Résumé Test')
-  const casedAgain = await store.saveQuestion({ ...base, question: '复用字典原名称', knowledgePoints: ['SIGN ERROR'] })
-  assert.equal(casedAgain.knowledgePoints[0].id, cased.knowledgePoints[0].id)
-  assert.equal(casedAgain.knowledgePoints[0].name, 'Sign Error', 'returned name is the stored canonical spelling')
-  // Fullwidth parentheses under this collation compare equal to ASCII ones;
-  // a different terminator is distinct. Both outcomes come from the unique key.
-  const punct = await store.saveQuestion({ ...base, question: '不同标点不自动合并', knowledgePoints: ['定积分计算。', '定积分计算（换序）', '定积分计算(换序)'] })
-  assert.equal(punct.knowledgePoints.length, 2)
-  // SQL inserts in stable codepoint order, while the public result is sorted by id.
-  // The two equal-under-collation variants share one link; one stored spelling remains.
-  assert.equal(punct.knowledgePoints.filter(p => p.name.includes('换序')).length, 1)
-  assert.ok(punct.knowledgePoints.every(p => p.id !== p1.knowledgePoints.find(old => old.name === '定积分计算').id))
+  // The canonical name operation trims only the edges, says created=false for
+  // existing collation-equivalent names and returns the already stored spelling/ID.
+  const cased = (await store.createKnowledgePoint({ name: 'Sign Error' })).knowledgePoint
+  assert.equal(cased.id, 13)
+  const lowerOnly = await store.createKnowledgePoint({ name: 'sign error' })
+  assert.equal(lowerOnly.created, false)
+  assert.deepEqual(lowerOnly.knowledgePoint, cased)
+  assert.equal(await count('knowledge_points'), beforeDictionary + 5)
+  const punct = (await store.createKnowledgePoint({ name: '定积分计算。' })).knowledgePoint
+  assert.ok(punct.id !== calc.id)
+  const fullWidth = await store.createKnowledgePoint({ name: '定积分计算（换序）' })
+  const asciiWidth = await store.createKnowledgePoint({ name: '定积分计算(换序)' })
+  assert.equal(fullWidth.created, true)
+  assert.equal(asciiWidth.created, false)
+  assert.deepEqual(asciiWidth.knowledgePoint, fullWidth.knowledgePoint)
+  assert.equal(await count('knowledge_points'), beforeDictionary + 7)
+  assert.equal((await store.createKnowledgePoint({ name: calc.name })).created, false)
+  // A spelling variant does not rename or rewrite the existing dictionary row.
+  assert.deepEqual((await admin.query(`SELECT id, name FROM ${testDb}.knowledge_points WHERE id = ?`, [calc.id]))[0][0], { id: calc.id, name: calc.name })
 
-  // Exactly 255 chars accepted, 256 rejected before any question/link changes.
+  // Exactly 255 UTF-16 code units is accepted; 256 is rejected before INSERT.
   const name255 = '考'.repeat(253) + '😀'
   assert.equal(name255.length, 255)
-  const longName = await store.saveQuestion({ ...base, question: '最长考点名称', knowledgePoints: [name255] })
-  const [dbName] = await admin.query(`SELECT CHAR_LENGTH(name) AS chars, LENGTH(name) AS bytes FROM ${testDb}.knowledge_points WHERE id = ?`, [longName.knowledgePoints[0].id])
+  const longName = await store.createKnowledgePoint({ name: ` ${name255} ` })
+  assert.equal(longName.created, true)
+  const [dbName] = await admin.query(`SELECT CHAR_LENGTH(name) AS chars, LENGTH(name) AS bytes FROM ${testDb}.knowledge_points WHERE id = ?`, [longName.knowledgePoint.id])
   assert.equal(Number(dbName[0].chars), 254)
   assert.ok(Number(dbName[0].bytes) > 255)
   const beforeRejected = await databaseSnapshot()
-  await assert.rejects(() => store.saveQuestion({ ...base, knowledgePoints: ['合法考点', 'x'.repeat(256)] }), /255/)
-  await assert.rejects(() => store.updateQuestion({ id: p3.id, knowledgePoints: ['合法考点', 'x'.repeat(256)] }), /255/)
-  await assert.rejects(() => store.updateQuestion({ id: p3.id, knowledgePoints: ['   '] }), /不能为空/)
-  await assert.rejects(() => store.updateQuestion({ id: p3.id, knowledgePoints: [] }), /1 到 10/)
+  for (const [input, pattern] of [[{ name: 'x'.repeat(256) }, /255/], [{ name: '   \n\t' }, /不能为空/], [{ name: '合法考点', id: 1 }, /不支持的字段/], [{ name: ['合法', '合规'] }, /字符串/], [{ name: null }, /字符串/], [{}, /name/], ['合法名称', /对象/]]) {
+    await assert.rejects(() => store.createKnowledgePoint(input), pattern)
+  }
   assert.deepEqual(await databaseSnapshot(), beforeRejected)
 
-  // Reordering an existing set is the same set; a duplicate input is normalized.
-  const reordered = await store.updateQuestion({ id: p1.id, knowledgePoints: ['定积分的应用', '定积分计算'] })
+  // Reordering an existing set or repeating its IDs is the same set; update is ID-only.
+  await new Promise(resolve => setTimeout(resolve, 15))
+  const reordered = await store.updateQuestion({ id: p1.id, knowledgePoints: [application.id, calc.id, application.id] })
   assert.deepEqual(reordered.knowledgePoints, originalLinksP1)
   assert.deepEqual(await linkRows(p1.id), originalLinksP1)
+  assert.equal((await admin.query(`SELECT updated_at FROM ${testDb}.math_questions WHERE id = ?`, [p1.id]))[0][0].updated_at, originalBefore.updated_at)
   // Update with no knowledgePoints keeps the whole set even when editing other fields.
   const otherEdit = await store.updateQuestion({ id: p1.id, analysis: '只更正解析，不改关联。', wrongAnswer: '新错解', errorReason: '新的错因' })
   assert.deepEqual(otherEdit.knowledgePoints, originalLinksP1)
@@ -387,50 +472,49 @@ test('knowledge-point dictionary and junction: reuse, dedupe, 255-char names, te
   assert.equal(questionAfterOther.created_at, originalBefore.created_at)
   assert.deepEqual(p2.knowledgePoints, await linkRows(p2.id))
   assert.deepEqual(p3.knowledgePoints, await linkRows(p3.id))
-  // Replacement removes only old links for this question, adds new names/links,
-  // preserves unrelated questions, old dictionary rows and every scalar field.
+  // Replacement removes only old links for this question and inserts only IDs
+  // supplied (never creates another canonical row, never edits unrelated questions).
   await new Promise(resolve => setTimeout(resolve, 15))
-  const replaced = await store.updateQuestion({ id: p1.id, knowledgePoints: ['变限积分求导', '定积分的应用', '定积分计算'] })
+  const dictionaryBeforeReplace = await admin.query(`SELECT * FROM ${testDb}.knowledge_points ORDER BY id`)
+  const replaced = await store.updateQuestion({ id: p1.id, knowledgePoints: [newton.id, substitution.id, application.id, application.id] })
+  assert.deepEqual(replaced.knowledgePoints, [application, substitution, newton], 'returned IDs/names are sorted ascending and use existing rows')
   assert.equal(replaced.id, p1.id)
   assert.equal(replaced.errorTime, originalBefore.error_time)
   assert.equal(replaced.errorReasonId, otherEdit.errorReasonId)
-  // Results are sorted by canonical dictionary id, not by input order.
-  assert.deepEqual(replaced.knowledgePoints.map(p => p.id), [...replaced.knowledgePoints.map(p => p.id)].sort((a, b) => a - b))
-  assert.deepEqual(replaced.knowledgePoints.map(p => p.name).sort(), ['定积分的应用', '变限积分求导', '定积分计算'].sort())
   assert.deepEqual(await linkRows(p1.id), replaced.knowledgePoints)
   assert.deepEqual(await linkRows(p2.id), originalLinksP2)
   assert.deepEqual(await linkRows(p3.id), originalLinksP3)
+  assert.deepEqual((await admin.query(`SELECT * FROM ${testDb}.knowledge_points ORDER BY id`))[0], dictionaryBeforeReplace[0])
   const questionAfterReplace = (await admin.query(`SELECT * FROM ${testDb}.math_questions WHERE id = ?`, [p1.id]))[0][0]
   assert.equal(questionAfterReplace.analysis, '只更正解析，不改关联。')
   assert.equal(questionAfterReplace.wrong_answer, '新错解')
   assert.equal(questionAfterReplace.created_at, originalBefore.created_at)
   assert.ok(questionAfterReplace.updated_at > questionAfterOther.updated_at)
-  const [oldPointStillThere] = await admin.query(`SELECT name FROM ${testDb}.knowledge_points WHERE id = ?`, [originalLinksP1[0].id])
-  assert.equal(oldPointStillThere[0].name, '定积分计算')
-  const replacedAgain = await store.updateQuestion({ id: p1.id, knowledgePoints: ['定积分计算', '变限积分求导', '定积分的应用'] })
-  assert.deepEqual(replacedAgain.knowledgePoints, replaced.knowledgePoints)
-  // The same name may be linked to many questions, with different sets.
-  const shared = replaced.knowledgePoints.find(p => p.name === '定积分计算')
-  assert.equal(shared.id, originalLinksP1[0].id)
-  assert.ok(replaced.knowledgePoints.some(p => p.name === '变限积分求导' && p.id !== originalLinksP1[1].id))
-  assert.equal((await admin.query(`SELECT COUNT(*) AS n FROM ${testDb}.knowledge_points WHERE name = ?`, ['变限积分求导']))[0][0].n, 1)
+  assert.deepEqual((await store.updateQuestion({ id: p1.id, knowledgePoints: [application.id, newton.id, substitution.id, calc.id] })).knowledgePoints, [calc, application, substitution, newton])
+  // Same canonical IDs may link to many questions in different combinations.
+  assert.ok((await linkRows(p2.id)).some(point => point.id === substitution.id))
+  assert.ok((await linkRows(p3.id)).some(point => point.id === newton.id))
+  assert.deepEqual(replaced.knowledgePoints.map(point => point.id), [application.id, substitution.id, newton.id])
+  const replacedAgain = await store.updateQuestion({ id: p1.id, knowledgePoints: [calc.id, application.id, substitution.id] })
+  assert.deepEqual(replacedAgain.knowledgePoints, [calc, application, substitution])
 
-  // Raw DB guards are active, not just application checks.
-  await assert.rejects(() => admin.execute(`INSERT INTO ${testDb}.question_knowledge_points (question_id, knowledge_point_id) VALUES (?, ?)`, [p2.id, shared.id]), /duplicate|1062/i)
-  await assert.rejects(() => admin.execute(`INSERT INTO ${testDb}.question_knowledge_points (question_id, knowledge_point_id) VALUES (?, ?)`, [2_000_000_000, shared.id]), /foreign key|1452/i)
+  // Raw DB guards remain: duplicate pair/dictionary key and unknown foreign keys.
+  await assert.rejects(() => admin.execute(`INSERT INTO ${testDb}.question_knowledge_points (question_id, knowledge_point_id) VALUES (?, ?)`, [p2.id, calc.id]), /duplicate|1062/i)
+  await assert.rejects(() => admin.execute(`INSERT INTO ${testDb}.question_knowledge_points (question_id, knowledge_point_id) VALUES (?, ?)`, [2_000_000_000, calc.id]), /foreign key|1452/i)
   await assert.rejects(() => admin.execute(`INSERT INTO ${testDb}.question_knowledge_points (question_id, knowledge_point_id) VALUES (?, ?)`, [p2.id, 4_000_000_000]), /foreign key|1452/i)
   await assert.rejects(() => admin.execute(`INSERT INTO ${testDb}.knowledge_points (name) VALUES (?)`, ['定积分计算']), /duplicate|1062/i)
-  await assert.rejects(() => admin.query(`DELETE FROM ${testDb}.knowledge_points WHERE id = ?`, [shared.id]), /foreign key|1451/i)
+  assert.equal((await store.createKnowledgePoint({ name: '定积分计算' })).created, false)
+  await assert.rejects(() => admin.query(`DELETE FROM ${testDb}.knowledge_points WHERE id = ?`, [calc.id]), /foreign key|1451/i)
   await assert.rejects(() => admin.query(`DELETE FROM ${testDb}.math_questions WHERE id = ?`, [p1.id]), /foreign key|1451/i)
   // Retired column/index are really absent and fresh DDL remains idempotent.
   await store.ensureSchema()
   const [schemaState] = await admin.query(`SELECT COUNT(*) AS n FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'math_questions' AND COLUMN_NAME = 'knowledge_point'`, [dbConfig.database])
   assert.equal(Number(schemaState[0].n), 0)
-  assert.deepEqual(replaced.knowledgePoints, await linkRows(p1.id))
-  await assert.rejects(() => store.updateQuestion({ id: 2_000_000_000, knowledgePoints: ['不存在题目的考点'] }), error => error.name === 'QuestionNotFoundError')
-  assert.equal((await admin.query(`SELECT COUNT(*) AS n FROM ${testDb}.knowledge_points WHERE name = ?`, ['不存在题目的考点']))[0][0].n, 0)
+  assert.deepEqual(replacedAgain.knowledgePoints, await linkRows(p1.id))
+  await assert.rejects(() => store.updateQuestion({ id: 2_000_000_000, knowledgePoints: [calc.id] }), error => error.name === 'QuestionNotFoundError')
+  await assert.rejects(() => store.updateQuestion({ id: 2_000_000_000, knowledgePoints: [2_000_000_001, calc.id] }), error => error.name === 'QuestionNotFoundError')
+  assert.equal(await count('knowledge_points'), beforeDictionary + 8)
 })
-
 test('real window under MySQL local time, cancellation before write, and failed connection error', async () => {
   const [clock] = await admin.query('SELECT @@session.time_zone AS zone, NOW(3) AS nowStamp, UTC_TIMESTAMP(3) AS utcStamp')
   const saved = await store.saveQuestion({ ...base, question: '错误时间应为本地时间而不是错误解法时间。' })

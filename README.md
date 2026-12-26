@@ -2,7 +2,7 @@
 
 面向考研数学备考的 DSH 角色插件。当前 profile 启用后，只有属于显示名称以 `math` 开头的工作区的会话，才会收到教师角色指令并使用数学工具：按考研数学老师的方式讲解、批改和规划，同时在本地 MySQL 的同一个 `math` 数据库保存错题、错因与考点字典、一题多考点的关联、学习计划和学习统计。其他工作区继续使用默认助手，不注入该指令，也不提供这些工具。
 
-## 当前提供什么（0.6.0）
+## 当前提供什么（0.7.0）
 
 - **教师角色**：在原有系统提示词之外追加独立段 `math:teacher-persona`，不删除宿主已有的工具、运行时上下文或审批机制。
 - **数据库注释**：六张表共 32 个字段；新建表由 `schema.js`（以及 `003` 迁移）写入表注释和字段注释，全部表、字段的非空中文注释以 `SCHEMA_COMMENTS` 为唯一文本来源。历史文字列的旧注释迁移见 [001_schema_comments.sql](<migrations/001_schema_comments.sql>)，当前完整清单见下文“数据库注释”。
@@ -10,7 +10,7 @@
 - **自适应教学**：默认先提示；用户要求直接讲解、已尝试但卡住或需要示范时给出完整、可核查的推导。批改时定位最早的实质性错误；长期规划只问关键项。
 - **错题持久化**：`math_save_question` 保存新题、正确答案、解析及数据库生成的错误时间；`wrong_answer` 保存错误答案；`error_reason_id` 是可空的 `INT` 外键，直接存 `error_reason.id`，不是错因文字。学生未提供自己的错误解法时，`wrong_answer` 与 `error_reason_id` 都是 SQL `NULL`。`math_update_question` 用于补录错因或更正已有记录，不新建行，也不改首次错误时间。
 - **错因字典与外键（0.5.0 新增）**：工具仍接收 `errorReason` 文字；同一事务内按原文复用或新增 `error_reason` 行，以其真实 `id` 写入 `math_questions.error_reason_id` 并返回 `errorReasonId`。外键 `fk_math_questions_error_reason` 为 `ON DELETE RESTRICT`：题目不能指向不存在的错因，不能直接删除被错题引用的错因。清空错题只置外键为 `NULL`，不删字典。已有 0.4.x 库先停插件并执行 [002_math_questions_error_reason_fk.sql](<migrations/002_math_questions_error_reason_fk.sql>)。
-- **考点字典与一题多考点（0.6.0 新增）**：模型向保存/更新工具提交 `knowledgePoints` 考点名称数组（1–10 项）；工具在题目事务内按名称复用或新增 `knowledge_points`，经中间表 `question_knowledge_points` 关联多个考点 ID，返回实际 `{ id, name }`。`math_questions.knowledge_point` 文字列和旧索引已退役删除，**题目表不再存任何考点数据**：既无单个 ID，也无逗号分隔的 ID 或 JSON。新增只读工具 `math_list_knowledge_points` 查询已有规范名称；已有 0.5.0 库先停写、备份并执行 [003_knowledge_points.sql](<migrations/003_knowledge_points.sql>)。
+- **考点字典与一题多考点（0.6.0 建表；0.7.0 改为仅 ID 关联）**：每道具体题保存前，模型先调用 `math_list_knowledge_points` **按 ID 升序分页读完整个字典，直到 `hasMore=false`**，按同一数学概念复用已有规范考点的 ID（同义/别称不另建，相关但不同粒度不强行合并）。确认缺少合适规范考点时调用新增的 `math_create_knowledge_point` 单独建立一个名称，并采用返回的真实 ID。`math_save_question` / `math_update_question` 的 `knowledgePoints` 必为 **1–10 个已有正整数 ID**（重复去重、升序返回），经 `question_knowledge_points` 关联，返回实际 `{ id, name }`。**保存/更新题目不按名称新增或解析考点，也不再接受名称字符串；创建工具不会自动关联题目。** `math_questions.knowledge_point` 列及旧索引已删除，题目表不存任何考点数据。六表结构不需要新迁移；已有 0.5.0 库仍未执行 003 的先按“考点结构迁移”处理，已到 0.6/0.7 结构的库直接随包重载代码即可。
 - **学习计划**：`study_plans` 一行保存一份独立计划（标题、考型、目标分、阶段、完整正文、状态），提供创建、读取、列出、更新和归档工具；没有阶段子表、任务子表、任务进度或改期历史。
 - **学习统计**：`study_statistics` 每行保存“对一道已保存题的一次实际学习／复盘记录”，通过真实 ID 关联题目、错因字典与可选计划；提供录入、更正、作废、明细查询和分组汇总，不自动记时或自动从聊天截获学习。
 - **可覆盖默认值**：教师设置及本地 MySQL 连接参数在插件 `config` 中配置，没有独立设置页。
@@ -22,7 +22,7 @@
 包名是 `@local/math`，插件行 ID 与显示名为 `math`。当前 desktop profile 已将它作为本地 bundle 链接到本目录。
 
 1. 在其他环境安装时，使用插件管理的“添加本地插件”或 `plugin_manager` 的 `install_bundle`，目标为 `math` 目录的绝对路径；安装包依赖已在 `package.json` 和 `package-lock.json` 中声明。
-2. 在名称以 `math` 开头的工作区新建会话，或使用已关联到该工作区的会话。下一次模型请求会包含教师指令和十二个数学工具。其他工作区不受影响。
+2. 在名称以 `math` 开头的工作区新建会话，或使用已关联到该工作区的会话。下一次模型请求会包含教师指令和十三个数学工具。其他工作区不受影响。
 3. 在插件管理中停用 `math` 会撤回教师指令和工具，并关闭三个存储各自的连接池；已写入 MySQL 的数据仍保留。重新启用后恢复。**停用插件不等于删除业务数据库。** 修改代码后要重新启用插件以重载运行中的 Host，再用新会话验收。
 
 ## 生效范围（工作区）
@@ -198,9 +198,9 @@
 | `id` | `INT UNSIGNED AUTO_INCREMENT` 主键 | 考点 ID。 |
 | `name` | `VARCHAR(255) NOT NULL`，`utf8mb4`、`utf8mb4_0900_ai_ci` | 唯一的规范考点名称。`uq_knowledge_points_name(name)` 为唯一索引；长中文/Emoji 按数据库字符计不超过 255。 |
 
-- 模型仍提交名称，插件写入时去除每项首尾空白，用 `INSERT ... ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)` 原子复用或新增。唯一索引使用 `utf8mb4_0900_ai_ci`：拉丁字母大小写及重音差异视为同名，全半角括号等排序等价的写法也归并；**不会**自动合并语义近义词、标点结尾不同或中英文不同表述。返回 `{ id, name }` 的 `name` 是已存字典名称，按 ID 升序。
-- 同一请求中重复/排序等价的名称解析到同一 ID 后只关联一次；多道题可共用考点，更新一道题的关联不影响其他题。字典与中间表均不做硬删除，外键 `RESTRICT` 阻止删除仍被引用的考点；未被引用的字典项也保留以复用历史命名。没有修改/删除/合并考点的工具。
-- 考点名称是当前规范字典值；直接修改 `knowledge_points.name` 后，错题关联查询和统计的显示会同步更新，ID 不变。`UNIQUE` 的键冲突可能受排序规则影响，不承诺保留任意输入的大小写或重音写法，若需保留特殊命名规范，应先在字典中登记该规范名并复用。
+- 只有 `math_create_knowledge_point` 写考点字典。它每次接收一个名称 `name`、去首尾空白后 1–255 字符；插件尝试 `INSERT`，正常提交时 `created=true, knowledgePoint={id,name}`。唯一索引 `utf8mb4_0900_ai_ci` 使同名或排序规则等价写法（如大小写、重音、全半角括号）触发重复键，插件回滚单条失败语句、只读回已有 `{id, name}` 并返回 `created=false`，不写重复行、不合并近义词。语义同义但文字不等价的名称仍可能并存，需模型谨慎选择和一个概念一个规范名。
+- **模型驱动，但保存只认字典里已有的 ID**：保存/更新在同一事务检查所有去重 ID 均存在，读回字典规范名称；任一 ID 缺失则拒绝整次操作，不自动建字典项、不跳过该项。相同的有效 ID 可在同题重复输入或跨题共用，关联每条题目—考点配对只写一次；返回 `{ id, name }` 按字典 ID 升序。字典与中间表均不做硬删除，外键 `RESTRICT` 阻止删除仍被引用的考点；未被引用的字典项也保留以复用历史命名。没有改名/删除/合并/别名管理工具。
+- 名称是当前规范字典值；若有其他运维直接修改 `knowledge_points.name`，错题关联查询和统计的显示会同步更新，ID 不变。字典的规范拼写由首次成功创建决定；之后用大小写、重音等排序等价写法调用创建工具只是复用返回原拼写，不会另存该拼写。如需不同规范名，应后续实现明确的管理工具而非在普通出题中改名。
 
 ### `question_knowledge_points`：题目—考点中间表（0.6.0 新建）
 
@@ -211,7 +211,7 @@
 | `question_id` | `BIGINT UNSIGNED NOT NULL` | FK → `math_questions(id)`，`ON DELETE RESTRICT ON UPDATE RESTRICT`，约束名 `fk_qkp_question`。 |
 | `knowledge_point_id` | `INT UNSIGNED NOT NULL` | FK → `knowledge_points(id)`，`ON DELETE RESTRICT ON UPDATE RESTRICT`，约束名 `fk_qkp_knowledge_point`。 |
 
-主键 `(question_id, knowledge_point_id)` 防止重复配对；反向索引 `idx_qkp_knowledge_point(knowledge_point_id, question_id)` 支持按考点查题目。应用层拒绝空白名称、非字符串项、非数组、超 10 项、超 255 字符等输入；数据库层以类型、唯一键、主键与外键兜底。新增/更新错题时插入关联与题目、字典解析在同一个 MySQL 事务，失败整体回滚；更新题目的 `knowledgePoints` 是完整替换该题集合（在锁定题目行后只替换该题关联），固定字典 ID 顺序返回；省略不改集合，仅重排或重复同一集合不改关联也不更新 `updated_at`，集合实际变化时更新该题 `updated_at`，`error_time` 不变。更新不存在的题目不建考点或关联。
+主键 `(question_id, knowledge_point_id)` 防止重复配对；反向索引 `idx_qkp_knowledge_point(knowledge_point_id, question_id)` 支持按考点查题目。应用层拒绝名称字符串、非整数项、空数组、零/负数、小数、超出 `INT UNSIGNED` 范围、超 10 项及不存在的 ID；数据库层以类型、唯一键、主键与外键兜底。新增/更新错题时读取已有考点、插入题目及各关联在同一个 MySQL 事务，失败整体回滚；更新题目的 `knowledgePoints` 是完整替换该题集合（在锁定题目行后只替换该题关联），固定字典 ID 顺序返回；省略不改集合，仅重排或重复同一集合不改关联也不更新 `updated_at`，集合实际变化时更新该题 `updated_at`，`error_time` 不变。更新不存在的题目不建考点或关联。
 
 ### `study_plans`：计划主表（0.4.0 新建）
 
@@ -253,14 +253,15 @@
 
 ## 模型工具
 
-全部十二个工具只对匹配的 `math*` 工作区可见；工具返回成功后才可声称已保存、更新或作废。除两个新增/更新错题工具外，其余只读工具为考点字典、计划与学习统计查询。
+全部十三个工具只对匹配的 `math*` 工作区可见；工具返回成功后才可声称已保存、更新或作废。考点有独立只读列表和单条创建工具，保存/更新题目不会写字典；其余工具为错因/计划/统计查询与写入。
 
 ### 错题与错因
 
 - `math_save_question`：必填 `question`、`correctAnswer`、`analysis`、`knowledgePoints`；`wrongAnswer`、`errorReason` 同时提供或省略，空时 `wrong_answer`／`error_reason_id` 落库为 `NULL`。返回 `{ ok, id, errorTime, hasErrorDetails, errorReasonId, knowledgePoints }`，`errorReasonId` 是字典 ID，`knowledgePoints` 是实际关联的 `[{ id, name }]`，不是题目 ID/单个考点 ID。即使学生只要答案也要先求完整解并保存；无法核验不编造解析。
-- `knowledgePoints`（保存必填、更新可选）必须是 **1–10 项名称字符串**；拒绝旧的 `knowledgePoint` 单字符串参数、数字、数字字符串、逗号拼接列表、null、空数组、空白字符串、非字符串项或超 255 字符。保存时同事务新增或复用字典并写入各关联，一题可多个考点；名称为空或全非法不落库。
-- `math_update_question`：按正整数 `id` 局部更新，至少改一个字段（`question`、`correctAnswer`、`analysis`、`knowledgePoints`、`wrongAnswer`/`errorReason` 成对）；不新建行、不改 `error_time`；不存在报错；一并返回当前 `errorReasonId`（题目无错因则为 `null`）及当前全部 `knowledgePoints`（按字典 ID 升序，省略考点参数也返回当前值）。传入 `knowledgePoints` **是整题集合替换而非追加**，例如从 `["A","C"]` 更新为 `["B"]` 后不再关联 A/C，只关联 B（原字典行仍保留）；省略保持原关联。工具层不接受传 `errorReasonId` 直接替换错题错因；更正传实际文字，由插件解析为真实字典 ID。
-- `math_list_knowledge_points`：只读查询已有字典，不创建或改数据；`query` 可选（名称片段，原文子串、不区分拉丁字母大小写，去首尾空白、空或 `null` 不过滤，上限 255）；`limit` 可选整数 1–50，默认 20。返回 `{ ok, total, count, knowledgePoints: [{ id, name }] }`，名称升序，`count` 为本页数量，`total` 为匹配总数。工具保存前可先查已有名称按原文复用，避免近义碎片；不返回题目、学习次数或错误率。
+- `knowledgePoints`（保存必填、更新可选）必须是 **1–10 项已有正整数考点 ID**；数字字符串、名称、逗号拼接列表、旧 `knowledgePoint` 单字符串参数、null、空数组、零/负数、小数、对象或超出字段范围的值均拒绝，合法重复去重。ID 只能来自实际查询/创建返回，不能凭近义名称猜 ID。保存前同事务检查所有 ID 存在，不存在不写题、错因或字典；一题可多考点，实际返回 `{id, name}`。
+- `math_update_question`：按正整数 `id` 局部更新，至少改一个字段（`question`、`correctAnswer`、`analysis`、`knowledgePoints`、`wrongAnswer`/`errorReason` 成对）；不新建行或考点、不改 `error_time`；不存在报错；一并返回当前 `errorReasonId`（题目无错因则为 `null`）及当前全部 `knowledgePoints`（按字典 ID 升序，省略考点参数也返回当前值）。传入 `knowledgePoints` **是整题 ID 集合替换而非追加**，例如原关联 `[1, 3]`，更新为 `[2]` 后只关联已有字典 ID 2（原字典行保留）；省略保持原关联。工具层不接受传 `errorReasonId` 直接替换错题错因；更正传实际文字，由插件解析为真实字典 ID。
+- `math_list_knowledge_points`：只读读取已有字典，**每次保存或更新题目之前读完全部条目**。`limit` 可选整数 1–100，默认 50；`offset` 可选非负整数，默认 0，按 `id` 升序稳定分页。返回 `{ ok, knowledgePoints: [{ id, name }], count, total, nextOffset, hasMore }`；`count` 本页数量、`total` 字典总条目数，`hasMore=true` 时 `nextOffset=offset+count` 用其取下一页，读完/本页为空时 `hasMore=false, nextOffset=null`。`total/hasMore` 以一致读取快照计算。删除旧 `query` 文本片段搜索，避免仅看一页或搜索漏项就断言不存在；不返回题目、统计或错误率，不创建或改数据。
+- `math_create_knowledge_point`：只在读完全部字典、确认没有同一数学概念的已有条目后，单独新增一个规范名称。参数仅 `{ name }`（一个字符串，去首尾空白后 1–255 字符），不接受数组/对象/ID 或额外字段。返回 `{ ok, created, knowledgePoint: { id, name } }`；`created=true` 是新插入，`false` 是唯一约束下已有排序等价条目的 ID/原规范名，不重复入库。唯一索引保证并发创建同名只落一行；它不判断同义不同文字，也不建立别名或合并。创建后须用真实 ID 保存/更新题目，本工具自身不创建题目、不自动添加关联。
 - 一条消息里各道独立题目各建一行；同一题干的小问合并一行；多轮提示、追问、分步求解只留一行。问候、纯概念问答、规划不建档。
 - 只在学生实际提供错误尝试时填两字段；教师自己推演的错误不算。工具结果为准；没有错题历史查询工具，不能假称已读过往记录。
 
@@ -323,15 +324,15 @@ npm test
 npm run test:integration
 ```
 
-- `npm test` 执行 `test/*.test.js` 共 29 项，覆盖配置默认值／校验、教师提示词、工作区匹配、工具来源、12 工具真实 DSH 注册和参数 schema（旧 `knowledgePoint`、字符串/逗号列表均被拒绝）、错误与考点字典、计划、统计及临时 MySQL 集成；需要本机测试 MySQL 可用。`node test/comments.check.mjs` 只读核对 README、`SCHEMA_COMMENTS` 与 DDL/迁移中的注释一致（6 表 32 列）。
+- `npm test` 执行 `test/*.test.js` 共 29 项，覆盖配置默认值／校验、教师提示词（全量分页、同义复用与粒度边界、单独创建、仅 ID 写入）、工作区匹配、工具来源、13 工具真实 DSH 原生注册和参数 schema（旧 `knowledgePoint`、名称数组、字符串/逗号列表、类型错误、空数组/超限均由 schema 或双半校验拒绝）、错误与考点字典、计划、统计及临时 MySQL 集成；需要本机测试 MySQL 可用。`node test/comments.check.mjs` 只读核对 README、`SCHEMA_COMMENTS` 与 DDL/迁移中的注释一致（6 表 32 列、版本一致）。
 - `npm run test:integration` 对三个集成文件共 **17 项**：原错题/错因 8 项、原学习计划与统计 7 项、考点专属 2 项，都使用独立临时库 `math_test_<pid>_<随机>`，只操作自建库并在清理阶段删除，绝不指向正式 `math`。测试不替代真实模型调用验收。
-- `test/persistence.integration.test.js` 验证 0.6 新库无 `knowledge_point` 列、OLD 索引不存在、`knowledge_points.id INT UNSIGNED`、名称唯一与 255 字符上限、真实多考点读写/复用/去重/排序结果、局部更新不丢关联、整体替换只影响一题、旧字典行保留、关联重复/孤儿/删除直写被数据库拒绝、文本保真/注入当数据/NULL、取消与连接失败；另建旧临时库跑历史 [002 SQL](<migrations/002_math_questions_error_reason_fk.sql>)，**旧库有未登记考点文字时 003 明确拒绝且不删列**，并回归 002 幂等与错因映射。
+- `test/persistence.integration.test.js` 验证 0.6 数据结构的无旧考点列/索引、类型/唯一键/外键保持；0.7 仅 ID 的数组与单名称校验，保存/更新不会新增字典行或接受名称、缺失 ID 不写题目/错因/字典；单条创建的大小写、重音、全半角等价 `created=false` 返回原规范名，255/256 UTF-16 边界；分页每页 ID/数量/nextOffset/hasMore/尾页空页；多考点共享、局部更新保留、替换只影响一题、更新时间；统一错误、文本保真/注入/NULL、取消/连接失败、错因回归、旧结构 003 拒绝。[002 历史迁移](<migrations/002_math_questions_error_reason_fk.sql>) 仍验证幂等与映射。
 - `test/study.integration.test.js` 验证六表结构、注释、计划/错因/统计原有语义、**统计 `groupBy: 'question'` 标签取题目原文而不访问已删考点列**、字典复用与 20000 错因、旧 0.4.1 `001` 注释迁移的独立历史夹具、统计按 `recorded_at` 筛选与作废重算、工具范围/取消/连接故障隔离；旧结构下三个存储初始化均被迁移守卫拒绝。
-- `test/knowledge-points.integration.test.js` 从真实 0.4.1 DDL 加当前 `001`、`002`（在隔离库中执行）得到 0.5.0 夹具，再执行 `003`：未登记旧文字/行导致拒绝且旧列保留；完成正式映射后只有 id=2 的三条规范关联、旧字段/索引删除、其它列/行/计划/统计/错因与时间戳保留、重复执行无副作用、迁移后新写入正常；另验证字典插入/链接插入的触发器失败整事务回滚、并发首次同名插入只留一条字典行、并发更新同题不留下半套或重复关联。
+- `test/knowledge-points.integration.test.js` 从真实 0.4.1 DDL 加当前 `001`、`002`（在隔离库中执行）得到 0.5.0 夹具，再执行 `003`：未登记旧文字/行导致拒绝且旧列保留；完成正式映射后只有 id=2 的三条规范关联、旧字段/索引删除、其它列/行/计划/统计/错因与时间戳保留、重复执行无副作用、迁移后用仅 ID 更新/保存且不写字典、分页及单条创建正常；另验证显式创建的触发器失败整事务回滚、并发首次同名插入只留一条、并发保存使用同一组 ID 不新增字典行、并发更新同题不留下半套或重复关联。
 
 ### 正式库初始化
 
-代码模块：`schema.js` 定义六张表的幂等 DDL 及旧结构迁移守卫；`question-store.js` 在事务中维护题目、`error_reason`（经 `error-reason.js`）与 `knowledge_points` / `question_knowledge_points`（经 `knowledge-points.js`）；`study-plan-store.js`、`study-statistics-store.js` 为独立存储；`study-validation.js`、`study-plan-validation.js` 是参数校验；`question-tools.js` 是错题/考点工具声明与渲染；`study-tools.js` 是计划/统计工具；`storage.js` 共享连接池与错误翻译。三个存储在真实 `math` 下操作，无新增数据库配置；`package.json`、lockfile、locales 为 `0.6.0`，其余四个原表及 `math_questions.error_reason_id` 外键不变。
+代码模块：`schema.js` 定义六张表的幂等 DDL 及旧结构迁移守卫；`question-store.js` 在事务中维护题目、`error_reason`（经 `error-reason.js`）与**只读校验已有考点 ID**，另提供独立的 `createKnowledgePoint` 和一致快照分页 `listKnowledgePoints`；`knowledge-points.js` 做名称/ID 数组/分页校验及已有 ID 查询，没有按名称解析插入的方法；`study-plan-store.js`、`study-statistics-store.js` 为独立存储；`study-validation.js`、`study-plan-validation.js` 是参数校验；`question-tools.js` 是错题/考点工具声明与渲染；`study-tools.js` 是计划/统计工具；`storage.js` 共享连接池与错误翻译。三个存储在真实 `math` 下操作，无新增数据库配置；`package.json`、lockfile、locales 为 `0.7.0`，六表结构及 `error_reason_id` 错因流程不变，不需要 004 迁移。
 
 验收时可直接查看：
 
@@ -363,7 +364,7 @@ SELECT q.id AS question_id,k.id AS point_id,k.name FROM math.math_questions q JO
 SELECT COUNT(*) AS questions_without_point FROM math.math_questions q LEFT JOIN math.question_knowledge_points qkp ON qkp.question_id=q.id WHERE qkp.question_id IS NULL;
 ```
 
-### 考点结构迁移（0.5.0 → 0.6.0）
+### 考点结构迁移（0.5.0 → 0.6.0；0.7.0 无结构变更）
 
 1. **先停用 `math` 插件并备份当前 `math` 库**（例如 `mysqldump --single-transaction ... math > backup.sql`）；确保没有其他写入者。`003` 不指定库名，必须由客户端选中当前 `math`，UTF-8 连接。脚本不会自动运行，也不会回退到旧结构写入。
 2. 使用客户端 `<` 重定向执行迁移（不要用 `-e "SOURCE ..."`，该客户端不接受；PowerShell 由 `cmd /c` 处理重定向）：
@@ -374,7 +375,7 @@ SELECT COUNT(*) AS questions_without_point FROM math.math_questions q LEFT JOIN 
 
 3. `003` 先校验 `fk_math_questions_error_reason` 表明它是 0.5.0 结构，再 `CREATE TABLE IF NOT EXISTS knowledge_points(... UNIQUE name)`、`question_knowledge_points(... PRIMARY KEY(question_id, knowledge_point_id) ... RESTRICT)` 并保留中文注释；只在本事务/连接的 `utf8mb4` 中插入三个经批准的规范名称：`莱布尼茨判别法`、`绝对收敛与条件收敛`、`p 级数的敛散性`。预期 id=2 的旧文字必须与 `交错级数的莱布尼茨判别法与绝对收敛、条件收敛的判定（$p$ 级数）` 二进制原文一致；其它非空旧文字或行、非预期 id=2 数据、未预期缺失均报错并保留旧列，不会用标点或猜测自动建考点。处理新增行时，先人工核定并扩充显式映射后重跑。
 4. 校验预期三行关联均存在、没有题目完全没有考点后，删除 `idx_math_questions_knowledge_point` 与 `math_questions.knowledge_point`。脚本不关闭 `foreign_key_checks`、不改题面/答案/解析/错因外键/错误时间/其它时间字段/统计和计划；DDL 分步提交而非单事务，失败后旧文字未丢、可修正后重跑，成功后重跑只做幂等完整性检查（新增已经完成不会再改任何行）。
-5. 确认结果与实际六表结构一致后，重新启用 0.6.0 插件。在 `math*` 工作区验收：保存带多个考点的题、保存一个考点、重复名称、更新考点为另一个集合、更新普通字段不改考点、查已有考点；用只读 SQL 核对真实 `knowledge_points`、`question_knowledge_points` 及 `math_questions`。修改错题工具的参数为 `knowledgePoints`，任何引用旧单字符串 `knowledgePoint` 的客户端提示/外部调用应同步更新；模型获取的规范名称可复用，不应编造 ID。
+5. 确认结果与实际六表结构一致后，重新启用当前 0.7.0 插件；不需要再次执行 003。在 `math*` 工作区验收：先分页读完已有字典，用已有 ID 保存多考点/单考点题；确认缺少概念时单独创建规范考点并复用返回 ID，保存时重复 ID 去重，更新为另一组已有 ID 是完整替换、省略不变；用只读 SQL 核对真实 `knowledge_points`、`question_knowledge_points` 及 `math_questions`。保存/创建工具的参数已分开，任何引用名称数组或旧单字符串 `knowledgePoint` 的外部提示/调用须同步更新；不要编造 ID，并发同名创建返回已有 ID。
 
 ### 已有库的注释迁移（0.4.0 → 0.4.1）
 
@@ -430,7 +431,8 @@ cmd /c '"C:\development\MySQL Server 9.7\bin\mysql.exe" --protocol=TCP -h 127.0.
 4. 视需要增加面板时应遵守 DSH Client Slot 与主题规范，并提供预置查询语句以便读取数据。
 5. 在插件文件夹保存一份总结日志采用 markdown 格式，在自动压缩或手动压缩上下文或发出 conclude 指令时总结错题与评价，追加标记时间、统计错误；这是独立待实现功能。
 6. 添加一个前端页面用于查询数据库内容，预备几条 SQL 语句方便读取。
-7. 每一道识别到的题目先分析考点等属性并入库。
+7. 每一道识别到的题目先分析考点，再按字典分页读取→规范 ID 复用/单独创建→保存已核验题目；当前教师指令已执行该流程，后续可增加辅助查询/审计。
 8. 错因字典若需严格并发去重，在保留现有 ID 和文字兼容的前提下设计规范哈希列与唯一约束迁移（考点字典已具备唯一约束）。
 9. 在现有字典与中间表基础上扩展**考点统计**专用查询工具或 `groupBy: 'knowledge_point'`：区分考点下题目数（`COUNT(DISTINCT qkp.question_id)`）与有效学习记录数（`COUNT(DISTINCT s.id)`，过滤 `voided_at IS NULL`）；多标签各组记录可重叠，不能把各组直接相加；不推算时长/正确率。若要让统计固定为“学习当时所属考点”，另设计历史快照表，不把当前实时归属误称历史归属。
-10. 考点字典管理可后续增加规范别名或人工合并工具，当前唯一索引只解决排序规则意义下的重名，不自动合并近义描述；规则说明保持当前全部为已实现功能、未实现项清晰列在后续方向，可添加自动合并近义考点功能
+10. 考点字典管理可后续增加规范别名、重命名或人工合并工具，当前唯一索引只解决排序规则意义下的重名，不自动合并语义近义词；需要合并时应保留主 ID、迁移去重关联并审计，不能直接删除仍被引用的字典行或在保存接口中静默处理。当前没有修改/删除/别名管理工具。
+11. 字典规模增大后可增加关键词检索、语义候选召回与人工审核；现阶段先要求模型分页读完全量字典，不能以单页查询替代全量复核。

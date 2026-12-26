@@ -30,10 +30,18 @@ const base = {
   question: '求 $\\int_0^1 x\\,dx$。',
   correctAnswer: '$\\frac12$',
   analysis: '原函数为 $\\frac{x^2}{2}$，代入上下限。',
-  knowledgePoints: ['定积分的基本计算', '定积分的基本性质'],
+  knowledgePoints: [],
 }
 const SEED_REASON = '种子错因：预先存在于 error_reason 字典的记录'
 const LONG_REASON = '错'.repeat(19_989) + '$\\frac12$' + '😀' // exactly 20000 UTF-16 code units: 19989 + 9 + 2
+const pointIds = []
+// 0.7.0 stores accept existing IDs only. These fixtures explicitly create
+// their canonical dictionary rows, then freeze shared ID references for tests.
+async function seedPoint(name) {
+  const result = await questions.createKnowledgePoint({ name })
+  pointIds.push(result.knowledgePoint.id)
+  return result.knowledgePoint.id
+}
 
 let admin
 let questions
@@ -500,6 +508,10 @@ test('historical 001 comment migration on an actual 0.4.x text-column fixture le
 
 test('question/error_reason dictionary: reuse existing text, new 20000-char reason, atomic failure, clear and corrections', async () => {
   const before = await databaseSnapshot()
+  const calcId = await seedPoint('定积分的基本计算')
+  const propId = await seedPoint('定积分的基本性质')
+  base.knowledgePoints = Object.freeze([calcId, propId])
+  assert.equal(await count('knowledge_points'), before.knowledgePoints + 2)
   const plain = await questions.saveQuestion(base)
   assert.equal(plain.errorReasonId, null)
   assert.equal(plain.hasErrorDetails, false)
@@ -576,6 +588,7 @@ test('question/error_reason dictionary: reuse existing text, new 20000-char reas
   const beforeTooLong = await databaseSnapshot()
   await assert.rejects(() => questions.saveQuestion({ ...base, wrongAnswer: '过长', errorReason: '错'.repeat(20_001) }), /20000/)
   await assert.rejects(() => questions.updateQuestion({ id: plain.id, wrongAnswer: '过长', errorReason: '错'.repeat(20_001) }), /20000/)
+  await assert.rejects(() => questions.updateQuestion({ id: plain.id, knowledgePoints: [calcId, 2_000_000_000], wrongAnswer: '错', errorReason: '不能部分更新' }), /不存在于 knowledge_points/)
   assert.deepEqual(await databaseSnapshot(), beforeTooLong)
 
   // A test-only trigger fails the dictionary insert before the question INSERT;
@@ -583,6 +596,9 @@ test('question/error_reason dictionary: reuse existing text, new 20000-char reas
   await admin.query(`CREATE TRIGGER ${testDb}.\`trg_test_fail_reason\` BEFORE INSERT ON ${testDb}.\`error_reason\` FOR EACH ROW
     BEGIN IF NEW.reason = 'FORCE_DICTIONARY_FAILURE' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'test induced dictionary failure'; END IF; END`)
   try {
+    // Invalid knowledge-point IDs are checked before any automatic error-reason creation.
+    await assert.rejects(() => questions.saveQuestion({ ...base, question: '事务回滚测试题', knowledgePoints: [calcId, 2_000_000_000], wrongAnswer: '错', errorReason: 'FORCE_DICTIONARY_FAILURE' }), /不存在于 knowledge_points/)
+    await assert.rejects(() => questions.updateQuestion({ id: plain.id, knowledgePoints: [calcId, 2_000_000_000], wrongAnswer: '错', errorReason: 'FORCE_DICTIONARY_FAILURE' }), /不存在于 knowledge_points/)
     await assert.rejects(() => questions.saveQuestion({ ...base, question: '事务回滚测试题', wrongAnswer: '错', errorReason: 'FORCE_DICTIONARY_FAILURE' }), /错题写入失败/)
     await assert.rejects(() => questions.updateQuestion({ id: cleared.id, wrongAnswer: '错', errorReason: 'FORCE_DICTIONARY_FAILURE' }), /错题更新失败/)
   } finally {
