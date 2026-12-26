@@ -1,0 +1,51 @@
+{
+  "name": "@local/math",
+  "version": "0.6.0",
+  "private": true,
+  "description": "Kaoyan mathematics tutor for math-prefixed DSH workspaces, with local MySQL questions, multi-point knowledge and error-reason dictionaries, study plans and study statistics.",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "prompt.js",
+    "workspace.js",
+    "question-store.js",
+    "question-tools.js",
+    "question-validation.js",
+    "storage.js",
+    "schema.js",
+    "error-reason.js",
+    "knowledge-points.js",
+    "study-plan-validation.js",
+    "study-plan-store.js",
+    "study-validation.js",
+    "study-statistics-store.js",
+    "study-tools.js",
+    "migrations/*.sql",
+    "cordis.patch.yml",
+    "icon.svg",
+    "locale/*.json",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "test:integration": "node --test test/persistence.integration.test.js test/study.integration.test.js test/knowledge-points.integration.test.js"
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "dependencies": {
+    "mysql2": "3.27.0"
+  }
+}

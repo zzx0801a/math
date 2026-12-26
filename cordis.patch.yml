@@ -1,0 +1,13 @@
+- insert:
+    - id: math
+      name: '@local/math'
+      config:
+        workspacePrefix: math
+        database: math
+        host: 127.0.0.1
+        port: 3306
+        user: root
+        password: '1234'
+        subject: 未指定
+        stage: 未指定
+        style: 引导
